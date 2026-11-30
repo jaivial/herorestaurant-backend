@@ -3,6 +3,8 @@ package api
 import (
 	"encoding/json"
 	"testing"
+
+	"preactvillacarmen/internal/giftcards"
 )
 
 func TestDecodeGiftCardsBotArgsLenient(t *testing.T) {
@@ -17,5 +19,32 @@ func TestDecodeGiftCardsBotArgsLenient(t *testing.T) {
 	var b giftCardsBotArgs
 	if err := decodeGiftCardsBotArgs(json.RawMessage(`{"action":"save_product","product":{"priceCents":{"x":1}}}`), &b); err == nil {
 		t.Fatal("want an error for an object price")
+	}
+}
+
+func TestDecodeGiftCardsBotArgsHolidayString(t *testing.T) {
+	var a giftCardsBotArgs
+	if err := decodeGiftCardsBotArgs(json.RawMessage(`{"action":"save_product","product":{"name":"X","holidayExceptions":""}}`), &a); err != nil {
+		t.Fatalf("decode: %v", err)
+	}
+	if len(a.Product.HolidayExceptions) != 0 {
+		t.Fatalf("want no exceptions, got %v", a.Product.HolidayExceptions)
+	}
+}
+
+func TestMergeGiftCardsBotProductKeepsOmittedFields(t *testing.T) {
+	cur := giftcards.Product{ID: 1, Slug: "menu-grupo-level-1-persona", Name: "Menú de grupo Level · 1 persona", PriceCents: 4000, ConditionsMD: "- desde la compra", ImageURL: "https://cdn/x.webp", IsActive: true,
+		Menus: []giftcards.MenuRef{{ID: 3, Name: "Level"}}, SEO: giftcards.SEO{Title: "T", JSONLDEnabled: true}}
+	var a giftCardsBotArgs
+	raw, err := decodeGiftCardsBotArgsRaw(json.RawMessage(`{"action":"save_product","product_id":1,"product":{"name":"Menú de grupo Level · 1 persona","conditionsMd":"- desde la fecha de compra"}}`), &a)
+	if err != nil {
+		t.Fatal(err)
+	}
+	m, err := mergeGiftCardsBotProduct(cur, raw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if m.Slug != cur.Slug || m.ConditionsMD != "- desde la fecha de compra" || m.ImageURL != cur.ImageURL || !m.IsActive || m.PriceCents != 4000 || m.SEO.Title != "T" || len(m.Menus) != 1 {
+		t.Fatalf("merge lost fields: %+v", m)
 	}
 }

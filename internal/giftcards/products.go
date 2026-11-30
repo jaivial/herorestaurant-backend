@@ -172,6 +172,14 @@ func (in *ProductInput) normalize() error {
 
 // SaveProduct creates (id=0) or updates a product with its menus/exceptions.
 func (s *Service) SaveProduct(ctx context.Context, rid int, id int64, in ProductInput, actor string) (*Product, error) {
+	// An edit without slug keeps the published URL (QA prod 2026-11-30: a bot
+	// edit of the conditions re-slugged menu-grupo-level-1-persona from the name
+	// and broke the public landing).
+	if id > 0 && strings.TrimSpace(in.Slug) == "" {
+		if cur, err := s.GetProduct(ctx, rid, ProductFilter{ID: id}); err == nil && cur != nil {
+			in.Slug = cur.Slug
+		}
+	}
 	if err := in.normalize(); err != nil {
 		return nil, err
 	}
