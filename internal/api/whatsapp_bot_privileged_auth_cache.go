@@ -1,6 +1,7 @@
 package api
 
 import (
+	"context"
 	"fmt"
 	"sync"
 	"time"
@@ -29,4 +30,16 @@ func botPrivilegedAuthCached(rid int, group, actor string) bool {
 	}
 	botCheckpoint("wa_bot_gift_cards_v1", "auth_cached restaurant_id=%d", rid)
 	return true
+}
+
+// botGroupSenderIsMemberOrRecent is the inbound membership gate with the same
+// short memory: a positive check is remembered, and a failed provider fetch
+// within the TTL of a positive one does not drop the message (QA prod
+// 2026-12-01: a request was silently skipped_not_group_member mid-session).
+func (s *Server) botGroupSenderIsMemberOrRecent(ctx context.Context, rid int, group, actor string) bool {
+	if s.botGroupSenderIsMember(ctx, rid, group, actor) {
+		botPrivilegedAuthRemember(rid, group, actor)
+		return true
+	}
+	return botPrivilegedAuthCached(rid, group, actor)
 }

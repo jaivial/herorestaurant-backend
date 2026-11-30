@@ -122,6 +122,10 @@ func (s *Server) botToolManageGiftCards(ctx context.Context, rid int, msg botWeb
 		return botJSON(map[string]any{"error": "no autorizado para gestionar tarjetas regalo desde este chat", "terminal": true}), nil
 	}
 	botCheckpoint("wa_bot_gift_cards_v1", "restaurant_id=%d action=%s", rid, a.Action)
+	if botGiftCardsWriteActions[a.Action] && strings.TrimSpace(msg.Text) != "" && !botTextHasWriteIntent(msg.Text) {
+		botCheckpoint("wa_bot_gift_cards_v1", "restaurant_id=%d write_blocked_no_intent action=%s", rid, a.Action)
+		return botJSON(map[string]any{"error": "el mensaje del usuario es una consulta, no pide ningún cambio: NO modifiques nada. Responde con la lectura y, si crees que quería un cambio, pregúntale antes.", "terminal": true}), nil
+	}
 	if a.Action == "save_product" && a.ProductID > 0 && a.Product != nil {
 		cur, err := s.giftCards().GetProduct(ctx, rid, giftcards.ProductFilter{ID: a.ProductID})
 		if err != nil || cur == nil {
