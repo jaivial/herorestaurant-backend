@@ -3,6 +3,7 @@ package giftcards
 import (
 	"context"
 	"database/sql"
+	"preactvillacarmen/internal/sqldb"
 	"strings"
 )
 
@@ -21,14 +22,14 @@ var holidayScopes = map[string]bool{"ES": true, "CV": true, "LOCAL": true, "IMPO
 func (s *Service) ListHolidays(ctx context.Context, rid int, from, to string) ([]Holiday, error) {
 	ctx, cancel := withTimeout(ctx)
 	defer cancel()
-	q := `SELECT id, scope, DATE_FORMAT(date,'%Y-%m-%d'), name, restaurant_id IS NULL, restaurant_id FROM holiday_calendar
+	q := `SELECT id, scope, ` + s.ymd("date") + `, name, restaurant_id IS NULL, restaurant_id FROM holiday_calendar
 		WHERE (restaurant_id IS NULL OR restaurant_id = ?)`
 	args := []any{rid}
 	if from != "" && to != "" {
 		q += " AND date BETWEEN ? AND ?"
 		args = append(args, from, to)
 	}
-	rows, err := s.DB.QueryContext(ctx, q+" ORDER BY date, scope", args...)
+	rows, err := s.DB.QueryContext(ctx, s.q(q+" ORDER BY date, scope"), args...)
 	if err != nil {
 		return nil, err
 	}
@@ -59,18 +60,14 @@ func (s *Service) AddHoliday(ctx context.Context, rid int, h Holiday) (int64, er
 	}
 	ctx, cancel := withTimeout(ctx)
 	defer cancel()
-	res, err := s.DB.ExecContext(ctx, "INSERT INTO holiday_calendar (restaurant_id, scope, date, name) VALUES (?, ?, ?, ?)", rid, h.Scope, h.Date, strings.TrimSpace(h.Name))
-	if err != nil {
-		return 0, err
-	}
-	return res.LastInsertId()
+	return sqldb.InsertID(ctx, s.Dialect, s.DB, s.q("INSERT INTO holiday_calendar (restaurant_id, scope, date, name) VALUES (?, ?, ?, ?)"), "id", rid, h.Scope, h.Date, strings.TrimSpace(h.Name))
 }
 
 // DeleteHoliday only removes tenant-owned rows (global seed is read-only).
 func (s *Service) DeleteHoliday(ctx context.Context, rid int, id int64) error {
 	ctx, cancel := withTimeout(ctx)
 	defer cancel()
-	res, err := s.DB.ExecContext(ctx, "DELETE FROM holiday_calendar WHERE id = ? AND restaurant_id = ?", id, rid)
+	res, err := s.DB.ExecContext(ctx, s.q("DELETE FROM holiday_calendar WHERE id = ? AND restaurant_id = ?"), id, rid)
 	return affected(res, err)
 }
 

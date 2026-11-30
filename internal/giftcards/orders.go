@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"math/big"
 	"net/mail"
+	"preactvillacarmen/internal/sqldb"
 	"strings"
 	"time"
 
@@ -133,17 +134,16 @@ func (s *Service) PrepareOrder(ctx context.Context, rid int, cp CapacityProvider
 	if o.BookingDate != "" {
 		bd, bt = o.BookingDate, o.BookingTime
 	}
-	res, err := tx.ExecContext(ctx2, `INSERT INTO gift_card_orders (restaurant_id, purchase_token, buyer_name, buyer_email, buyer_phone,
+	o.ID, err = sqldb.InsertID(ctx2, s.Dialect, tx, s.q(`INSERT INTO gift_card_orders (restaurant_id, purchase_token, buyer_name, buyer_email, buyer_phone,
 		recipient_name, sender_name, dedication, send_to_recipient, recipient_email, booking_date, booking_time, people_total, total_cents, currency, status)
-		VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,'pending')`, rid, o.PurchaseToken, o.BuyerName, o.BuyerEmail, o.BuyerPhone, o.RecipientName,
+		VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,'pending')`), "id", rid, o.PurchaseToken, o.BuyerName, o.BuyerEmail, o.BuyerPhone, o.RecipientName,
 		o.SenderName, o.Dedication, b2i(o.SendToRecipient), o.RecipientEmail, bd, bt, o.PeopleTotal, o.TotalCents, o.Currency)
 	if err != nil {
 		return nil, nil, err
 	}
-	o.ID, _ = res.LastInsertId()
 	o.Number = OrderNumber(o.ID)
 	for _, it := range o.Items {
-		if _, err := tx.ExecContext(ctx2, "INSERT INTO gift_card_order_items (order_id, product_id, quantity, unit_price_cents, people_per_card) VALUES (?,?,?,?,?)",
+		if _, err := tx.ExecContext(ctx2, s.q("INSERT INTO gift_card_order_items (order_id, product_id, quantity, unit_price_cents, people_per_card) VALUES (?,?,?,?,?)"),
 			o.ID, it.ProductID, it.Quantity, it.UnitPriceCents, it.PeoplePerCard); err != nil {
 			return nil, nil, err
 		}
@@ -159,15 +159,17 @@ func (s *Service) PrepareOrder(ctx context.Context, rid int, cp CapacityProvider
 func (s *Service) AttachSession(ctx context.Context, orderID int64, sessionID string) error {
 	ctx, cancel := withTimeout(ctx)
 	defer cancel()
-	_, err := s.DB.ExecContext(ctx, "UPDATE gift_card_orders SET stripe_session_id = ? WHERE id = ?", sessionID, orderID)
+	_, err := s.DB.ExecContext(ctx, s.q("UPDATE gift_card_orders SET stripe_session_id = ? WHERE id = ?"), sessionID, orderID)
 	return err
 }
 
-const orderCols = `o.id, o.restaurant_id, o.purchase_token, o.buyer_name, o.buyer_email, o.buyer_phone, o.recipient_name, o.sender_name,
-	o.dedication, o.send_to_recipient, o.recipient_email, COALESCE(DATE_FORMAT(o.booking_date,'%Y-%m-%d'),''), COALESCE(o.booking_time,''),
+func (s *Service) orderCols() string {
+	return `o.id, o.restaurant_id, o.purchase_token, o.buyer_name, o.buyer_email, o.buyer_phone, o.recipient_name, o.sender_name,
+	o.dedication, o.send_to_recipient, o.recipient_email, COALESCE(` + s.ymd("o.booking_date") + `,''), COALESCE(o.booking_time,''),
 	o.people_total, o.total_cents, o.currency, o.status, o.stripe_session_id, o.stripe_payment_intent_id, o.receipt_pdf_url,
 	o.cards_image_url, o.paid_at, o.created_at,
 	(SELECT COUNT(*) FROM gift_cards gc WHERE gc.order_id = o.id), (SELECT COUNT(*) FROM gift_cards gc WHERE gc.order_id = o.id AND gc.redeemed = 1)`
+}
 
 func scanOrder(sc scanner) (*Order, error) {
 	var o Order
@@ -193,13 +195,13 @@ func (s *Service) OrderBy(ctx context.Context, rid int, col string, val any) (*O
 	}
 	ctx, cancel := withTimeout(ctx)
 	defer cancel()
-	q := "SELECT " + orderCols + " FROM gift_card_orders o WHERE o." + col + " = ?"
+	q := "SELECT " + s.orderCols() + " FROM gift_card_orders o WHERE o." + col + " = ?"
 	args := []any{val}
 	if rid > 0 {
 		q += " AND o.restaurant_id = ?"
 		args = append(args, rid)
 	}
-	o, err := scanOrder(s.DB.QueryRowContext(ctx, q+" LIMIT 1", args...))
+	o, err := scanOrder(s.DB.QueryRowContext(ctx, s.q(q+" LIMIT 1"), args...))
 	if err == sql.ErrNoRows {
 		return nil, ErrNotFound
 	}
@@ -210,8 +212,8 @@ func (s *Service) OrderBy(ctx context.Context, rid int, col string, val any) (*O
 }
 
 func (s *Service) loadItems(ctx context.Context, o *Order) error {
-	rows, err := s.DB.QueryContext(ctx, `SELECT i.product_id, COALESCE(p.name,''), i.quantity, i.unit_price_cents, i.people_per_card
-		FROM gift_card_order_items i LEFT JOIN gift_card_products p ON p.id = i.product_id WHERE i.order_id = ? ORDER BY i.id`, o.ID)
+	rows, err := s.DB.QueryContext(ctx, s.q(`SELECT i.product_id, COALESCE(p.name,''), i.quantity, i.unit_price_cents, i.people_per_card
+		FROM gift_card_order_items i LEFT JOIN gift_card_products p ON p.id = i.product_id WHERE i.order_id = ? ORDER BY i.id`), o.ID)
 	if err != nil {
 		return err
 	}
@@ -238,12 +240,17 @@ func (s *Service) ListOrders(ctx context.Context, rid int, f OrderQuery) ([]*Ord
 	defer cancel()
 	where := " WHERE o.restaurant_id = ?"
 	args := []any{rid}
+	// MySQL utf8mb4_unicode_ci compares case-insensitively; PG needs ILIKE/LOWER.
+	like, email := " LIKE ", "o.buyer_email = ? OR o.recipient_email = ?"
+	if s.pg() {
+		like, email = " ILIKE ", "LOWER(o.buyer_email) = ? OR LOWER(o.recipient_email) = ?"
+	}
 	if f.Status != "" {
 		where += " AND o.status = ?"
 		args = append(args, f.Status)
 	}
 	if f.Email != "" {
-		where += " AND (o.buyer_email = ? OR o.recipient_email = ?)"
+		where += " AND (" + email + ")"
 		args = append(args, strings.ToLower(f.Email), strings.ToLower(f.Email))
 	}
 	if f.Phone != "" {
@@ -255,21 +262,21 @@ func (s *Service) ListOrders(ctx context.Context, rid int, f OrderQuery) ([]*Ord
 		args = append(args, strings.ToUpper(f.Code), rid)
 	}
 	if q := strings.TrimSpace(f.Q); q != "" {
-		like := "%" + q + "%"
+		pat := "%" + q + "%"
 		n := int64(-1)
 		_, _ = fmt.Sscanf(strings.TrimPrefix(strings.ToUpper(q), "TR-"), "%d", &n)
-		where += " AND (o.id = ? OR o.buyer_name LIKE ? OR o.buyer_email LIKE ? OR o.buyer_phone LIKE ? OR o.recipient_name LIKE ? OR o.id IN (SELECT order_id FROM gift_cards WHERE code LIKE ? AND restaurant_id = ?))"
-		args = append(args, n, like, like, like, like, like, rid)
+		where += " AND (o.id = ? OR o.buyer_name" + like + "? OR o.buyer_email" + like + "? OR o.buyer_phone" + like + "? OR o.recipient_name" + like + "? OR o.id IN (SELECT order_id FROM gift_cards WHERE code" + like + "? AND restaurant_id = ?))"
+		args = append(args, n, pat, pat, pat, pat, pat, rid)
 	}
 	var total int
-	if err := s.DB.QueryRowContext(ctx, "SELECT COUNT(*) FROM gift_card_orders o"+where, args...).Scan(&total); err != nil {
+	if err := s.DB.QueryRowContext(ctx, s.q("SELECT COUNT(*) FROM gift_card_orders o"+where), args...).Scan(&total); err != nil {
 		return nil, 0, err
 	}
 	page := f.Page
 	if page < 1 {
 		page = 1
 	}
-	rows, err := s.DB.QueryContext(ctx, "SELECT "+orderCols+" FROM gift_card_orders o"+where+" ORDER BY o.id DESC LIMIT 25 OFFSET ?", append(args, (page-1)*25)...)
+	rows, err := s.DB.QueryContext(ctx, s.q("SELECT "+s.orderCols()+" FROM gift_card_orders o"+where+" ORDER BY o.id DESC LIMIT 25 OFFSET ?"), append(args, (page-1)*25)...)
 	if err != nil {
 		return nil, 0, err
 	}
@@ -300,7 +307,7 @@ func (s *Service) attachDeliveries(ctx context.Context, orders []*Order) error {
 		byID[o.ID] = o
 		ph, args = append(ph, "?"), append(args, o.ID)
 	}
-	rows, err := s.DB.QueryContext(ctx, "SELECT order_id, id, channel, status, attempts, last_error, sent_at FROM gift_card_deliveries WHERE order_id IN ("+strings.Join(ph, ",")+") ORDER BY id", args...)
+	rows, err := s.DB.QueryContext(ctx, s.q("SELECT order_id, id, channel, status, attempts, last_error, sent_at FROM gift_card_deliveries WHERE order_id IN ("+strings.Join(ph, ",")+") ORDER BY id"), args...)
 	if err != nil {
 		return err
 	}
@@ -338,18 +345,22 @@ func (s *Service) Redemptions(ctx context.Context, rid int, date string, page in
 		args = append(args, date)
 	}
 	var total int
-	if err := s.DB.QueryRowContext(ctx, "SELECT COUNT(*) FROM gift_cards c"+where, args...).Scan(&total); err != nil {
+	if err := s.DB.QueryRowContext(ctx, s.q("SELECT COUNT(*) FROM gift_cards c"+where), args...).Scan(&total); err != nil {
 		return nil, 0, err
 	}
 	if page < 1 {
 		page = 1
 	}
-	rows, err := s.DB.QueryContext(ctx, `SELECT c.id, c.code, COALESCE(p.name,''), COALESCE(p.people_per_card,1), c.redeemed_at,
+	override, reason := "COALESCE((SELECT e.type = 'redeemed_override'", "JSON_UNQUOTE(JSON_EXTRACT(e.payload,'$.reason'))"
+	if s.pg() {
+		override, reason = "COALESCE((SELECT (e.type = 'redeemed_override')::int", "e.payload->>'reason'"
+	}
+	rows, err := s.DB.QueryContext(ctx, s.q(`SELECT c.id, c.code, COALESCE(p.name,''), COALESCE(p.people_per_card,1), c.redeemed_at,
 		COALESCE(TRIM(CONCAT(COALESCE(rm.first_name,''),' ',COALESCE(rm.last_name,''))),''),
-		COALESCE((SELECT e.type = 'redeemed_override' FROM gift_card_events e WHERE e.gift_card_id = c.id AND e.type LIKE 'redeemed%' ORDER BY e.id DESC LIMIT 1), 0),
-		COALESCE((SELECT JSON_UNQUOTE(JSON_EXTRACT(e.payload,'$.reason')) FROM gift_card_events e WHERE e.gift_card_id = c.id AND e.type LIKE 'redeemed%' ORDER BY e.id DESC LIMIT 1), '')
+		`+override+` FROM gift_card_events e WHERE e.gift_card_id = c.id AND e.type LIKE 'redeemed%' ORDER BY e.id DESC LIMIT 1), 0),
+		COALESCE((SELECT `+reason+` FROM gift_card_events e WHERE e.gift_card_id = c.id AND e.type LIKE 'redeemed%' ORDER BY e.id DESC LIMIT 1), '')
 		FROM gift_cards c LEFT JOIN gift_card_products p ON p.id = c.product_id LEFT JOIN restaurant_members rm ON rm.id = c.redeemed_by_member_id`+
-		where+" ORDER BY c.redeemed_at DESC LIMIT 50 OFFSET ?", append(args, (page-1)*50)...)
+		where+" ORDER BY c.redeemed_at DESC LIMIT 50 OFFSET ?"), append(args, (page-1)*50)...)
 	if err != nil {
 		return nil, 0, err
 	}
@@ -392,15 +403,15 @@ func (s *Service) MarkPaid(ctx context.Context, orderID int64, paymentIntent str
 	}
 	defer tx.Rollback()
 	var status string
-	if err := tx.QueryRowContext(ctx2, "SELECT status FROM gift_card_orders WHERE id = ? FOR UPDATE", orderID).Scan(&status); err != nil {
+	if err := tx.QueryRowContext(ctx2, s.q("SELECT status FROM gift_card_orders WHERE id = ? FOR UPDATE"), orderID).Scan(&status); err != nil {
 		return nil, false, err
 	}
 	if status == "pending" || status == "failed" {
-		if _, err := tx.ExecContext(ctx2, "UPDATE gift_card_orders SET status = 'paid', paid_at = NOW(), stripe_payment_intent_id = ? WHERE id = ?", paymentIntent, orderID); err != nil {
+		if _, err := tx.ExecContext(ctx2, s.q("UPDATE gift_card_orders SET status = 'paid', paid_at = "+s.now()+", stripe_payment_intent_id = ? WHERE id = ?"), paymentIntent, orderID); err != nil {
 			return nil, false, err
 		}
-		rows, err := tx.QueryContext(ctx2, `SELECT i.product_id, i.quantity, o.restaurant_id, COALESCE(p.validity_months, 12)
-			FROM gift_card_order_items i JOIN gift_card_orders o ON o.id = i.order_id LEFT JOIN gift_card_products p ON p.id = i.product_id WHERE i.order_id = ?`, orderID)
+		rows, err := tx.QueryContext(ctx2, s.q(`SELECT i.product_id, i.quantity, o.restaurant_id, COALESCE(p.validity_months, 12)
+			FROM gift_card_order_items i JOIN gift_card_orders o ON o.id = i.order_id LEFT JOIN gift_card_products p ON p.id = i.product_id WHERE i.order_id = ?`), orderID)
 		if err != nil {
 			return nil, false, err
 		}
@@ -421,13 +432,13 @@ func (s *Service) MarkPaid(ctx context.Context, orderID int64, paymentIntent str
 		for _, l := range lines {
 			for i := 0; i < l.qty; i++ {
 				tok, _ := uuid.NewV7()
-				if err := insertCard(ctx2, tx, orderID, l, tok.String()); err != nil {
+				if err := s.insertCard(ctx2, tx, orderID, l, tok.String()); err != nil {
 					return nil, false, err
 				}
 			}
 		}
-		if _, err := tx.ExecContext(ctx2, `INSERT INTO gift_card_deliveries (order_id, channel) SELECT id, 'email' FROM gift_card_orders WHERE id = ?
-			UNION ALL SELECT id, 'whatsapp' FROM gift_card_orders WHERE id = ? AND buyer_phone <> ''`, orderID, orderID); err != nil {
+		if _, err := tx.ExecContext(ctx2, s.q(`INSERT INTO gift_card_deliveries (order_id, channel) SELECT id, 'email' FROM gift_card_orders WHERE id = ?
+			UNION ALL SELECT id, 'whatsapp' FROM gift_card_orders WHERE id = ? AND buyer_phone <> ''`), orderID, orderID); err != nil {
 			return nil, false, err
 		}
 		s.LogEvent(ctx2, tx, nil, &orderID, "order_paid", "stripe", "")
@@ -440,17 +451,25 @@ func (s *Service) MarkPaid(ctx context.Context, orderID int64, paymentIntent str
 	return o, created, err
 }
 
-func insertCard(ctx context.Context, tx *sql.Tx, orderID int64, l struct {
+func (s *Service) insertCard(ctx context.Context, tx *sql.Tx, orderID int64, l struct {
 	pid              int64
 	qty, rid, months int
 }, tok string) error {
+	expires := "DATE_ADD(NOW(), INTERVAL ? MONTH)"
+	if s.pg() {
+		expires = s.now() + " + make_interval(months => CAST(? AS integer))"
+	}
 	for attempt := 0; attempt < 5; attempt++ {
-		_, err := tx.ExecContext(ctx, `INSERT INTO gift_cards (order_id, restaurant_id, product_id, code, qr_token, expires_at)
-			VALUES (?, ?, ?, ?, ?, DATE_ADD(NOW(), INTERVAL ? MONTH))`, orderID, l.rid, l.pid, NewCode(), tok, l.months)
+		// PG: a failed statement aborts the tx, so each try runs in a savepoint.
+		err := sqldb.TxStatementScope(ctx, s.Dialect, tx, func() error {
+			_, err := tx.ExecContext(ctx, s.q(`INSERT INTO gift_cards (order_id, restaurant_id, product_id, code, qr_token, expires_at)
+			VALUES (?, ?, ?, ?, ?, `+expires+`)`), orderID, l.rid, l.pid, NewCode(), tok, l.months)
+			return err
+		})
 		if err == nil {
 			return nil
 		}
-		if !strings.Contains(err.Error(), "Duplicate") {
+		if !sqldb.IsUniqueViolation(err) {
 			return err
 		}
 	}
@@ -461,11 +480,11 @@ func insertCard(ctx context.Context, tx *sql.Tx, orderID int64, l struct {
 func (s *Service) SetOrderStatus(ctx context.Context, orderID int64, status, actor string) error {
 	ctx, cancel := withTimeout(ctx)
 	defer cancel()
-	if _, err := s.DB.ExecContext(ctx, "UPDATE gift_card_orders SET status = ? WHERE id = ?", status, orderID); err != nil {
+	if _, err := s.DB.ExecContext(ctx, s.q("UPDATE gift_card_orders SET status = ? WHERE id = ?"), status, orderID); err != nil {
 		return err
 	}
 	if status == "refunded" {
-		_, _ = s.DB.ExecContext(ctx, "UPDATE gift_cards SET voided = 1 WHERE order_id = ? AND redeemed = 0", orderID)
+		_, _ = s.DB.ExecContext(ctx, s.q("UPDATE gift_cards SET voided = 1 WHERE order_id = ? AND redeemed = 0"), orderID)
 	}
 	s.LogEvent(ctx, s.DB, nil, &orderID, "order_"+status, actor, "")
 	return nil
@@ -474,7 +493,8 @@ func (s *Service) SetOrderStatus(ctx context.Context, orderID int64, status, act
 func (s *Service) SetOrderAssets(ctx context.Context, orderID int64, receiptURL, imageURL string) error {
 	ctx, cancel := withTimeout(ctx)
 	defer cancel()
-	_, err := s.DB.ExecContext(ctx, "UPDATE gift_card_orders SET receipt_pdf_url = IF(? <> '', ?, receipt_pdf_url), cards_image_url = IF(? <> '', ?, cards_image_url) WHERE id = ?",
+	_, err := s.DB.ExecContext(ctx, s.nq("UPDATE gift_card_orders SET receipt_pdf_url = IF(? <> '', ?, receipt_pdf_url), cards_image_url = IF(? <> '', ?, cards_image_url) WHERE id = ?",
+		"UPDATE gift_card_orders SET receipt_pdf_url = CASE WHEN CAST(? AS varchar) <> '' THEN ? ELSE receipt_pdf_url END, cards_image_url = CASE WHEN CAST(? AS varchar) <> '' THEN ? ELSE cards_image_url END WHERE id = ?"),
 		receiptURL, receiptURL, imageURL, imageURL, orderID)
 	return err
 }
@@ -482,6 +502,6 @@ func (s *Service) SetOrderAssets(ctx context.Context, orderID int64, receiptURL,
 func (s *Service) SetCardQRImage(ctx context.Context, cardID int64, url string) error {
 	ctx, cancel := withTimeout(ctx)
 	defer cancel()
-	_, err := s.DB.ExecContext(ctx, "UPDATE gift_cards SET qr_image_url = ? WHERE id = ?", url, cardID)
+	_, err := s.DB.ExecContext(ctx, s.q("UPDATE gift_cards SET qr_image_url = ? WHERE id = ?"), url, cardID)
 	return err
 }

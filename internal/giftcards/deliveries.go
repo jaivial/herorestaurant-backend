@@ -19,8 +19,9 @@ func (s *Service) QueueDelivery(ctx context.Context, rid int, orderID int64, cha
 	}
 	ctx, cancel := withTimeout(ctx)
 	defer cancel()
-	res, err := s.DB.ExecContext(ctx, `INSERT INTO gift_card_deliveries (order_id, channel) SELECT id, ? FROM gift_card_orders
-		WHERE id = ? AND restaurant_id = ? AND status = 'paid'`, channel, orderID, rid)
+	res, err := s.DB.ExecContext(ctx, s.nq(`INSERT INTO gift_card_deliveries (order_id, channel) SELECT id, ? FROM gift_card_orders
+		WHERE id = ? AND restaurant_id = ? AND status = 'paid'`, `INSERT INTO gift_card_deliveries (order_id, channel) SELECT id, CAST(? AS varchar) FROM gift_card_orders
+		WHERE id = ? AND restaurant_id = ? AND status = 'paid'`), channel, orderID, rid)
 	if err := affected(res, err); err != nil {
 		return err
 	}
@@ -32,7 +33,7 @@ func (s *Service) QueueDelivery(ctx context.Context, rid int, orderID int64, cha
 func (s *Service) ProcessDeliveries(ctx context.Context, d Dispatcher) {
 	qctx, cancel := withTimeout(ctx)
 	rows, err := s.DB.QueryContext(qctx, `SELECT d.id, d.order_id, d.channel, d.attempts, o.restaurant_id FROM gift_card_deliveries d
-		JOIN gift_card_orders o ON o.id = d.order_id WHERE d.status IN ('pending','retrying') AND d.next_attempt_at <= NOW() ORDER BY d.id LIMIT 20`)
+		JOIN gift_card_orders o ON o.id = d.order_id WHERE d.status IN ('pending','retrying') AND d.next_attempt_at <= `+s.now()+` ORDER BY d.id LIMIT 20`)
 	if err != nil {
 		cancel()
 		logf("deliveries query: %v", err)
@@ -61,7 +62,7 @@ func (s *Service) ProcessDeliveries(ctx context.Context, d Dispatcher) {
 		}
 		uctx, ucancel := withTimeout(ctx)
 		if err == nil {
-			_, _ = s.DB.ExecContext(uctx, "UPDATE gift_card_deliveries SET status = 'sent', attempts = attempts + 1, sent_at = NOW(), last_error = '' WHERE id = ?", j.id)
+			_, _ = s.DB.ExecContext(uctx, s.q("UPDATE gift_card_deliveries SET status = 'sent', attempts = attempts + 1, sent_at = "+s.now()+", last_error = '' WHERE id = ?"), j.id)
 			logf("delivery_sent order=%d channel=%s", j.orderID, j.channel)
 		} else {
 			status := "retrying"
@@ -69,8 +70,8 @@ func (s *Service) ProcessDeliveries(ctx context.Context, d Dispatcher) {
 				status = "failed"
 			}
 			backoff := time.Duration(1<<uint(j.attempts)) * time.Minute
-			_, _ = s.DB.ExecContext(uctx, "UPDATE gift_card_deliveries SET status = ?, attempts = attempts + 1, last_error = ?, next_attempt_at = ? WHERE id = ?",
-				status, clip(err.Error(), 500), time.Now().Add(backoff), j.id)
+			_, _ = s.DB.ExecContext(uctx, s.q("UPDATE gift_card_deliveries SET status = ?, attempts = attempts + 1, last_error = ?, next_attempt_at = ? WHERE id = ?"),
+				status, clip(err.Error(), 500), s.wallArg(time.Now().Add(backoff)), j.id)
 			logf("delivery_%s order=%d channel=%s err=%v", status, j.orderID, j.channel, err)
 		}
 		ucancel()

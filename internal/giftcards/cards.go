@@ -7,10 +7,12 @@ import (
 	"time"
 )
 
-const cardCols = `c.id, c.order_id, c.product_id, c.code, c.qr_token, COALESCE(p.name,''), COALESCE(i.people_per_card, p.people_per_card, 1),
-	c.qr_image_url, c.redeemed, c.redeemed_at, c.voided, c.expires_at, o.status, COALESCE(DATE_FORMAT(o.booking_date,'%Y-%m-%d'),''),
+func (s *Service) cardCols() string {
+	return `c.id, c.order_id, c.product_id, c.code, c.qr_token, COALESCE(p.name,''), COALESCE(i.people_per_card, p.people_per_card, 1),
+	c.qr_image_url, c.redeemed, c.redeemed_at, c.voided, c.expires_at, o.status, COALESCE(` + s.ymd("o.booking_date") + `,''),
 	COALESCE(o.booking_time,''), o.recipient_name, o.sender_name, o.dedication,
 	COALESCE(TRIM(CONCAT(COALESCE(rm.first_name,''),' ',COALESCE(rm.last_name,''))),'')`
+}
 
 const cardFrom = ` FROM gift_cards c JOIN gift_card_orders o ON o.id = c.order_id
 	LEFT JOIN gift_card_products p ON p.id = c.product_id
@@ -57,7 +59,7 @@ func cardStatus(c *Card, now time.Time) string {
 func (s *Service) queryCards(ctx context.Context, rid int, baseURL, where string, args ...any) ([]*Card, error) {
 	ctx, cancel := withTimeout(ctx)
 	defer cancel()
-	rows, err := s.DB.QueryContext(ctx, "SELECT "+cardCols+cardFrom+" WHERE c.restaurant_id = ? AND "+where+" ORDER BY c.id", append([]any{rid}, args...)...)
+	rows, err := s.DB.QueryContext(ctx, s.q("SELECT "+s.cardCols()+cardFrom+" WHERE c.restaurant_id = ? AND "+where+" ORDER BY c.id"), append([]any{rid}, args...)...)
 	if err != nil {
 		return nil, err
 	}
@@ -84,8 +86,8 @@ func (s *Service) queryCards(ctx context.Context, rid int, baseURL, where string
 }
 
 func (s *Service) productMenuNames(ctx context.Context, rid int) (map[int64][]string, error) {
-	rows, err := s.DB.QueryContext(ctx, `SELECT pm.product_id, COALESCE(m.menu_title,'') FROM gift_card_product_menus pm
-		JOIN gift_card_products p ON p.id = pm.product_id JOIN menus m ON m.id = pm.menu_id WHERE p.restaurant_id = ?`, rid)
+	rows, err := s.DB.QueryContext(ctx, s.q(`SELECT pm.product_id, COALESCE(m.menu_title,'') FROM gift_card_product_menus pm
+		JOIN gift_card_products p ON p.id = pm.product_id JOIN menus m ON m.id = pm.menu_id WHERE p.restaurant_id = ?`), rid)
 	if err != nil {
 		return nil, err
 	}
@@ -130,8 +132,8 @@ func (s *Service) CardByID(ctx context.Context, rid int, baseURL string, id int6
 func (s *Service) OrderDetail(ctx context.Context, rid int, orderID int64) ([]Delivery, []Event, error) {
 	ctx, cancel := withTimeout(ctx)
 	defer cancel()
-	rows, err := s.DB.QueryContext(ctx, `SELECT d.id, d.channel, d.status, d.attempts, d.last_error, d.sent_at FROM gift_card_deliveries d
-		JOIN gift_card_orders o ON o.id = d.order_id WHERE d.order_id = ? AND o.restaurant_id = ? ORDER BY d.id`, orderID, rid)
+	rows, err := s.DB.QueryContext(ctx, s.q(`SELECT d.id, d.channel, d.status, d.attempts, d.last_error, d.sent_at FROM gift_card_deliveries d
+		JOIN gift_card_orders o ON o.id = d.order_id WHERE d.order_id = ? AND o.restaurant_id = ? ORDER BY d.id`), orderID, rid)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -145,8 +147,12 @@ func (s *Service) OrderDetail(ctx context.Context, rid int, orderID int64) ([]De
 		}
 	}
 	rows.Close()
-	rows, err = s.DB.QueryContext(ctx, `SELECT e.id, e.gift_card_id, e.type, e.actor, COALESCE(CAST(e.payload AS CHAR),'{}'), e.created_at FROM gift_card_events e
-		WHERE e.order_id = ? OR e.gift_card_id IN (SELECT id FROM gift_cards WHERE order_id = ? AND restaurant_id = ?) ORDER BY e.id`, orderID, orderID, rid)
+	payload := "CAST(e.payload AS CHAR)"
+	if s.pg() {
+		payload = "e.payload::text"
+	}
+	rows, err = s.DB.QueryContext(ctx, s.q(`SELECT e.id, e.gift_card_id, e.type, e.actor, COALESCE(`+payload+`,'{}'), e.created_at FROM gift_card_events e
+		WHERE e.order_id = ? OR e.gift_card_id IN (SELECT id FROM gift_cards WHERE order_id = ? AND restaurant_id = ?) ORDER BY e.id`), orderID, orderID, rid)
 	if err != nil {
 		return dels, nil, err
 	}

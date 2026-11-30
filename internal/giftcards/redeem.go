@@ -91,7 +91,7 @@ func (s *Service) Redeem(ctx context.Context, rid int, cardID int64, in RedeemIn
 		if time.Now().After(c.expires) && !in.Override {
 			return false, "", fmt.Errorf("%w: caducada", ErrNotRedeemable)
 		}
-		_, err := tx.ExecContext(ctx, "UPDATE gift_cards SET redeemed = 1, redeemed_at = NOW(), redeemed_by_member_id = ? WHERE id = ?", in.MemberID, cardID)
+		_, err := tx.ExecContext(ctx, s.q("UPDATE gift_cards SET redeemed = 1, redeemed_at = "+s.now()+", redeemed_by_member_id = ? WHERE id = ?"), in.MemberID, cardID)
 		typ := "redeemed"
 		if in.Override {
 			typ = "redeemed_override"
@@ -108,7 +108,7 @@ func (s *Service) Unredeem(ctx context.Context, rid int, cardID int64, in Redeem
 		if !c.redeemed {
 			return true, "", nil
 		}
-		_, err := tx.ExecContext(ctx, "UPDATE gift_cards SET redeemed = 0, redeemed_at = NULL, redeemed_by_member_id = NULL WHERE id = ?", cardID)
+		_, err := tx.ExecContext(ctx, s.q("UPDATE gift_cards SET redeemed = 0, redeemed_at = NULL, redeemed_by_member_id = NULL WHERE id = ?"), cardID)
 		return false, "unredeemed", err
 	}, in)
 	return err
@@ -119,7 +119,7 @@ func (s *Service) Void(ctx context.Context, rid int, cardID int64, in RedeemInpu
 		if c.voided {
 			return true, "", nil
 		}
-		_, err := tx.ExecContext(ctx, "UPDATE gift_cards SET voided = 1 WHERE id = ?", cardID)
+		_, err := tx.ExecContext(ctx, s.q("UPDATE gift_cards SET voided = 1 WHERE id = ?"), cardID)
 		return false, "voided", err
 	}, in)
 	return err
@@ -129,7 +129,7 @@ func (s *Service) Void(ctx context.Context, rid int, cardID int64, in RedeemInpu
 func (s *Service) VoidOrder(ctx context.Context, rid int, orderID int64, in RedeemInput) (int, error) {
 	ctx, cancel := withTimeout(ctx)
 	defer cancel()
-	res, err := s.DB.ExecContext(ctx, "UPDATE gift_cards SET voided = 1 WHERE order_id = ? AND restaurant_id = ? AND redeemed = 0 AND voided = 0", orderID, rid)
+	res, err := s.DB.ExecContext(ctx, s.q("UPDATE gift_cards SET voided = 1 WHERE order_id = ? AND restaurant_id = ? AND redeemed = 0 AND voided = 0"), orderID, rid)
 	if err != nil {
 		return 0, err
 	}
@@ -153,8 +153,8 @@ func (s *Service) mutateCard(ctx context.Context, rid int, cardID int64, fn func
 	}
 	defer tx.Rollback()
 	var c lockedCard
-	err = tx.QueryRowContext(ctx, `SELECT c.redeemed, c.voided, c.expires_at, o.status FROM gift_cards c JOIN gift_card_orders o ON o.id = c.order_id
-		WHERE c.id = ? AND c.restaurant_id = ? FOR UPDATE`, cardID, rid).Scan(&c.redeemed, &c.voided, &c.expires, &c.orderStatus)
+	err = tx.QueryRowContext(ctx, s.q(`SELECT c.redeemed, c.voided, c.expires_at, o.status FROM gift_cards c JOIN gift_card_orders o ON o.id = c.order_id
+		WHERE c.id = ? AND c.restaurant_id = ? FOR UPDATE`), cardID, rid).Scan(&c.redeemed, &c.voided, &c.expires, &c.orderStatus)
 	if errors.Is(err, sql.ErrNoRows) {
 		return false, ErrNotFound
 	}
@@ -191,12 +191,16 @@ func (s *Service) Stats(ctx context.Context, rid int) (Stats, error) {
 	ctx, cancel := withTimeout(ctx)
 	defer cancel()
 	var st Stats
-	err := s.DB.QueryRowContext(ctx, `SELECT
-		(SELECT COUNT(*) FROM gift_cards c JOIN gift_card_orders o ON o.id = c.order_id WHERE c.restaurant_id = ? AND o.status = 'paid' AND o.paid_at >= NOW() - INTERVAL 30 DAY),
-		(SELECT COALESCE(SUM(total_cents),0) FROM gift_card_orders WHERE restaurant_id = ? AND status = 'paid' AND paid_at >= NOW() - INTERVAL 30 DAY),
-		(SELECT COUNT(*) FROM gift_cards c JOIN gift_card_orders o ON o.id = c.order_id WHERE c.restaurant_id = ? AND o.status = 'paid' AND c.redeemed = 0 AND c.voided = 0 AND c.expires_at > NOW()),
-		(SELECT COALESCE(SUM(COALESCE(p.people_per_card,1)),0) FROM gift_cards c JOIN gift_card_orders o ON o.id = c.order_id LEFT JOIN gift_card_products p ON p.id = c.product_id WHERE c.restaurant_id = ? AND o.status = 'paid' AND c.redeemed = 0 AND c.voided = 0 AND c.expires_at > NOW()),
-		(SELECT COUNT(*) FROM gift_cards WHERE restaurant_id = ? AND redeemed = 1 AND DATE(redeemed_at) = CURDATE())`,
+	now, ago30, today := s.now(), "NOW() - INTERVAL 30 DAY", "CURDATE()"
+	if s.pg() {
+		ago30, today = now+" - INTERVAL '30 days'", "CAST("+now+" AS date)"
+	}
+	err := s.DB.QueryRowContext(ctx, s.q(`SELECT
+		(SELECT COUNT(*) FROM gift_cards c JOIN gift_card_orders o ON o.id = c.order_id WHERE c.restaurant_id = ? AND o.status = 'paid' AND o.paid_at >= `+ago30+`),
+		(SELECT COALESCE(SUM(total_cents),0) FROM gift_card_orders WHERE restaurant_id = ? AND status = 'paid' AND paid_at >= `+ago30+`),
+		(SELECT COUNT(*) FROM gift_cards c JOIN gift_card_orders o ON o.id = c.order_id WHERE c.restaurant_id = ? AND o.status = 'paid' AND c.redeemed = 0 AND c.voided = 0 AND c.expires_at > `+now+`),
+		(SELECT COALESCE(SUM(COALESCE(p.people_per_card,1)),0) FROM gift_cards c JOIN gift_card_orders o ON o.id = c.order_id LEFT JOIN gift_card_products p ON p.id = c.product_id WHERE c.restaurant_id = ? AND o.status = 'paid' AND c.redeemed = 0 AND c.voided = 0 AND c.expires_at > `+now+`),
+		(SELECT COUNT(*) FROM gift_cards WHERE restaurant_id = ? AND redeemed = 1 AND CAST(redeemed_at AS DATE) = `+today+`)`),
 		rid, rid, rid, rid, rid).Scan(&st.SoldLast30, &st.RevenueLast30Cents, &st.PendingCards, &st.PendingPeople, &st.RedeemedToday)
 	return st, err
 }

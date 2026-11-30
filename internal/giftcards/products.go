@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"preactvillacarmen/internal/sqldb"
 	"regexp"
 	"strings"
 )
@@ -62,7 +63,7 @@ func (s *Service) ListProducts(ctx context.Context, rid int, f ProductFilter) ([
 		args = append(args, f.Slug)
 	}
 	q += " ORDER BY p.sort_order, p.id"
-	rows, err := s.DB.QueryContext(ctx, q, args...)
+	rows, err := s.DB.QueryContext(ctx, s.q(q), args...)
 	if err != nil {
 		return nil, err
 	}
@@ -84,8 +85,8 @@ func (s *Service) ListProducts(ctx context.Context, rid int, f ProductFilter) ([
 }
 
 func (s *Service) attachProductRelations(ctx context.Context, rid int, byID map[int64]*Product) error {
-	rows, err := s.DB.QueryContext(ctx, `SELECT pm.product_id, m.id, COALESCE(m.menu_title,'') FROM gift_card_product_menus pm
-		JOIN gift_card_products p ON p.id = pm.product_id JOIN menus m ON m.id = pm.menu_id WHERE p.restaurant_id = ?`, rid)
+	rows, err := s.DB.QueryContext(ctx, s.q(`SELECT pm.product_id, m.id, COALESCE(m.menu_title,'') FROM gift_card_product_menus pm
+		JOIN gift_card_products p ON p.id = pm.product_id JOIN menus m ON m.id = pm.menu_id WHERE p.restaurant_id = ?`), rid)
 	if err != nil {
 		return err
 	}
@@ -97,8 +98,8 @@ func (s *Service) attachProductRelations(ctx context.Context, rid int, byID map[
 		}
 	}
 	rows.Close()
-	rows, err = s.DB.QueryContext(ctx, `SELECT e.product_id, DATE_FORMAT(e.date,'%Y-%m-%d') FROM gift_card_holiday_exceptions e
-		JOIN gift_card_products p ON p.id = e.product_id WHERE p.restaurant_id = ?`, rid)
+	rows, err = s.DB.QueryContext(ctx, s.q(`SELECT e.product_id, `+s.ymd("e.date")+` FROM gift_card_holiday_exceptions e
+		JOIN gift_card_products p ON p.id = e.product_id WHERE p.restaurant_id = ?`), rid)
 	if err != nil {
 		return err
 	}
@@ -186,43 +187,45 @@ func (s *Service) SaveProduct(ctx context.Context, rid int, id int64, in Product
 		in.SEO.Title, in.SEO.Description, in.SEO.H1, in.SEO.CanonicalURL, in.SEO.OGImageURL, b2i(in.SEO.Noindex), b2i(in.SEO.JSONLDEnabled),
 		b2i(in.IsActive), in.SortOrder}
 	if id == 0 {
-		res, err := tx.ExecContext(ctx2, `INSERT INTO gift_card_products (name, slug, description, price_cents, currency, people_per_card,
+		newID, err := sqldb.InsertID(ctx2, s.Dialect, tx, s.q(`INSERT INTO gift_card_products (name, slug, description, price_cents, currency, people_per_card,
 			validity_months, max_per_order, stock, allow_date_selection, require_date_selection, allow_holidays, conditions_md, image_url,
 			seo_title, seo_description, seo_h1, canonical_url, og_image_url, noindex, jsonld_enabled, is_active, sort_order, restaurant_id)
-			VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`, append(args, rid)...)
+			VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`), "id", append(args, rid)...)
 		if err != nil {
 			return nil, err
 		}
-		id, _ = res.LastInsertId()
+		id = newID
 	} else {
-		res, err := tx.ExecContext(ctx2, `UPDATE gift_card_products SET name=?, slug=?, description=?, price_cents=?, currency=?, people_per_card=?,
+		res, err := tx.ExecContext(ctx2, s.q(`UPDATE gift_card_products SET name=?, slug=?, description=?, price_cents=?, currency=?, people_per_card=?,
 			validity_months=?, max_per_order=?, stock=?, allow_date_selection=?, require_date_selection=?, allow_holidays=?, conditions_md=?, image_url=?,
 			seo_title=?, seo_description=?, seo_h1=?, canonical_url=?, og_image_url=?, noindex=?, jsonld_enabled=?, is_active=?, sort_order=?
-			WHERE restaurant_id = ? AND id = ? AND archived_at IS NULL`, append(args, rid, id)...)
+			WHERE restaurant_id = ? AND id = ? AND archived_at IS NULL`), append(args, rid, id)...)
 		if err != nil {
 			return nil, err
 		}
 		if n, _ := res.RowsAffected(); n == 0 {
 			var exists int
-			if tx.QueryRowContext(ctx2, "SELECT 1 FROM gift_card_products WHERE restaurant_id = ? AND id = ? AND archived_at IS NULL", rid, id).Scan(&exists) != nil {
+			if tx.QueryRowContext(ctx2, s.q("SELECT 1 FROM gift_card_products WHERE restaurant_id = ? AND id = ? AND archived_at IS NULL"), rid, id).Scan(&exists) != nil {
 				return nil, ErrNotFound
 			}
 		}
 	}
-	if _, err := tx.ExecContext(ctx2, "DELETE FROM gift_card_product_menus WHERE product_id = ?", id); err != nil {
+	if _, err := tx.ExecContext(ctx2, s.q("DELETE FROM gift_card_product_menus WHERE product_id = ?"), id); err != nil {
 		return nil, err
 	}
 	for _, m := range in.MenuIDs {
-		if _, err := tx.ExecContext(ctx2, "INSERT IGNORE INTO gift_card_product_menus (product_id, menu_id) SELECT ?, id FROM menus WHERE id = ? AND restaurant_id = ?", id, m, rid); err != nil {
+		if _, err := tx.ExecContext(ctx2, s.nq("INSERT IGNORE INTO gift_card_product_menus (product_id, menu_id) SELECT ?, id FROM menus WHERE id = ? AND restaurant_id = ?",
+			"INSERT INTO gift_card_product_menus (product_id, menu_id) SELECT CAST(? AS bigint), id FROM menus WHERE id = ? AND restaurant_id = ? ON CONFLICT DO NOTHING"), id, m, rid); err != nil {
 			return nil, err
 		}
 	}
-	if _, err := tx.ExecContext(ctx2, "DELETE FROM gift_card_holiday_exceptions WHERE product_id = ?", id); err != nil {
+	if _, err := tx.ExecContext(ctx2, s.q("DELETE FROM gift_card_holiday_exceptions WHERE product_id = ?"), id); err != nil {
 		return nil, err
 	}
 	for _, d := range in.HolidayExceptions {
 		if isISODate(d) {
-			if _, err := tx.ExecContext(ctx2, "INSERT IGNORE INTO gift_card_holiday_exceptions (product_id, date) VALUES (?, ?)", id, d); err != nil {
+			if _, err := tx.ExecContext(ctx2, s.nq("INSERT IGNORE INTO gift_card_holiday_exceptions (product_id, date) VALUES (?, ?)",
+				"INSERT INTO gift_card_holiday_exceptions (product_id, date) VALUES (?, ?) ON CONFLICT DO NOTHING"), id, d); err != nil {
 				return nil, err
 			}
 		}
@@ -237,7 +240,7 @@ func (s *Service) SaveProduct(ctx context.Context, rid int, id int64, in Product
 func (s *Service) SetProductActive(ctx context.Context, rid int, id int64, active bool) error {
 	ctx, cancel := withTimeout(ctx)
 	defer cancel()
-	res, err := s.DB.ExecContext(ctx, "UPDATE gift_card_products SET is_active = ? WHERE restaurant_id = ? AND id = ? AND archived_at IS NULL", b2i(active), rid, id)
+	res, err := s.DB.ExecContext(ctx, s.q("UPDATE gift_card_products SET is_active = ? WHERE restaurant_id = ? AND id = ? AND archived_at IS NULL"), b2i(active), rid, id)
 	return affected(res, err)
 }
 
@@ -245,7 +248,7 @@ func (s *Service) SetProductActive(ctx context.Context, rid int, id int64, activ
 func (s *Service) ArchiveProduct(ctx context.Context, rid int, id int64) error {
 	ctx, cancel := withTimeout(ctx)
 	defer cancel()
-	res, err := s.DB.ExecContext(ctx, "UPDATE gift_card_products SET archived_at = NOW(), is_active = 0, slug = CONCAT(slug, '-archived-', id) WHERE restaurant_id = ? AND id = ? AND archived_at IS NULL", rid, id)
+	res, err := s.DB.ExecContext(ctx, s.q("UPDATE gift_card_products SET archived_at = "+s.now()+", is_active = 0, slug = CONCAT(slug, '-archived-', id) WHERE restaurant_id = ? AND id = ? AND archived_at IS NULL"), rid, id)
 	return affected(res, err)
 }
 
