@@ -3528,3 +3528,41 @@ Cookie-session auth. All write endpoints require `reservas` role.
 - `POST /api/admin/config/ads/{adId}/image/upload` — raw upload to BunnyCDN. On success sets `image_generation_status='ready'` (clears any stale `pending`).
 - `POST /api/admin/config/ads/{adId}/image/enhance` — AI enhance (WaveSpeed / OpenAI edit). Sets `pending` + `image_generation_started_at` on entry, `ready` on success, `failed` on any error. The status persists across the call so the row stays as a skeleton even if the page is reloaded mid-flight.
 - `POST /api/admin/config/ads/{adId}/image/generate` — AI text-to-image (WaveSpeed z-image/turbo). Same status lifecycle as `/enhance`.
+
+## Tarjetas regalo (gift_cards_v1)
+
+Contrato: `docs/gift-cards/CONTRACT.md`. Dominio: `internal/giftcards` (servicio reutilizable); HTTP en `internal/api/gift_cards_*.go`; tools Forky en `assistant_gift_cards_tools.go`. Migraciones `209_gift_cards.sql`, `210_holiday_calendar_seed.sql`.
+Respuestas `{success:true,...}` / `{success:false,message}`. Importes en céntimos.
+
+### Público (tenant por host; 404 si el restaurante no tiene Stripe Connect con cobros activos)
+- `GET /api/gift-cards` → `{success, products:[Product], stripeReady}` (sin Stripe: `products:[]`, `stripeReady:false`, 200).
+- `GET /api/gift-cards/{slug}` → `{success, product, related:[Product]}`.
+- `GET /api/gift-cards/availability?month=YYYY-MM&people=N&productIds=1,2` → `{success, days:[{date,state,holidayName?}]}`. Estados: available, few, full, insufficient, closed, holiday_blocked, holiday_allowed, past, out_of_validity. Orden de reglas: pasado, cerrado, aforo, validez, festivo.
+- `POST /api/gift-cards/checkout` body `{items:[{productId,quantity}], buyer:{name,email,phone}, recipient?:{name,email,send}, senderName?, dedication?, booking?:{date,time}, acceptTerms:true}` → `{success, checkoutUrl, sessionId}`. Checkout Session creada en la cuenta conectada (direct charge + application_fee). success_url: `{origin}/tarjetas-regalo/compra-completada?session_id={CHECKOUT_SESSION_ID}`; cancel_url: `{origin}/tarjetas-regalo?pago=cancelado`. Cuenta demo: paga al instante.
+- `GET /api/gift-cards/orders/{sessionId}` → `{success, status, purchaseToken?}` (si sigue pending, verifica contra Stripe y emite).
+- `GET /api/gift-cards/t/{purchaseToken}` → `{success, order:{number,createdAt,buyerName,peopleTotal,totalCents,currency}, cards:[Card], conditionsMd}`.
+- `POST /api/gift-cards/recover {email}` → siempre `{success:true}` (reenvía por email pedidos pagados; rate limit).
+
+QR: codifica `{PUBLIC_BASE_URL del restaurante}/gc/v/{qrToken}`. Página de compra enlazada en emails: `/tarjetas-regalo/t/{purchaseToken}`.
+
+### Stripe
+- Webhook: se reutiliza `POST /api/stripe/connect-webhook` (firma `STRIPE_CONNECT_WEBHOOK_SECRET`, anti-replay 5 min, dedupe `stripe_events`). Eventos: `checkout.session.completed` (metadata `gift_order_id` → re-lectura de la sesión en la cuenta conectada, importe verificado → pagado + tarjetas + QR/PDF/PNG + envíos), `payment_intent.payment_failed` → failed, `charge.refunded` → refunded/partially_refunded (anula tarjetas no canjeadas), `account.updated` → refresca y replica en `restaurant_stripe_accounts`. `/api/stripe/webhook` sigue siendo el de site builder.
+- `GET /api/admin/stripe/connect/status` → `{success, connect:{...}}` (mismo DTO que /config/stripe-connect).
+- `POST /api/admin/stripe/connect/onboarding` (admin) → `{success, url}`.
+
+### Admin (bo_session) `/api/admin/gift-cards`
+- `GET|POST /products`, `GET|PUT|DELETE /products/{id}` (DELETE = archivar), `PATCH /products/{id}/active {isActive}`. Body producto = Product + `menuIds?:[int]`.
+- `GET /orders?q=&status=&page=` → `{orders,total,page,pageSize:25}`; `GET /orders/{id}` → `{order,cards,deliveries,events}`.
+- `POST /orders/{id}/resend {channel:'email'|'whatsapp'}`; `POST /orders/{id}/refund` (admin; reembolso total en la cuenta conectada).
+- `GET /cards/{code}` → ficha (order view + `card`).
+- `GET /scan/{qrToken}?menuId=` → `{result:'valid'|'already_used'|'expired'|'holiday_not_allowed'|'menu_not_included'|'not_found'|'pending_payment', card, order, rules}` (tarjeta anulada → not_found con card.status=voided).
+- `POST /cards/{id}/redeem {override?,reason?}` (transacción + SELECT … FOR UPDATE; idempotente → `alreadyRedeemed:true`; override solo admin con reason, permite caducadas). `POST /cards/{id}/unredeem {reason}` (admin). `POST /cards/{id}/void` (admin).
+- `GET /stats` → `{soldLast30, revenueLast30Cents, pendingCards, pendingPeople, redeemedToday}`.
+- `GET /api/admin/holidays?from=&to=`, `POST /api/admin/holidays {scope:'LOCAL'|'ES'|'CV'|'IMPORTANT', date, name}`, `DELETE /api/admin/holidays/{id}` (o `?id=`; solo filas del restaurante, el seed global es de solo lectura).
+
+### Interno (`X-Api-Token` + `restaurant_id` (query o `X-Restaurant-Id`) + `X-Bot-Jid`/`?jid=` en la allowlist privilegiada del bot)
+`GET /api/internal/gift-cards/products`, `GET /orders`, `GET /orders/search?email|phone|code`, `GET /cards/{code}`, `POST /cards/{code}/redeem`, `POST /orders/{id}/resend {channel}`, `POST /orders/{id}/void {reason}`, `GET /stats`, `GET /holidays`.
+Tools Forky: gift_cards_products, gift_cards_search_orders, gift_cards_card, gift_cards_stats, gift_cards_holidays, gift_cards_redeem*, gift_cards_resend*, gift_cards_void_order* (*con token de confirmación).
+
+### Envíos
+`gift_card_deliveries` (email siempre; WhatsApp si hay teléfono). Worker cada minuto, backoff exponencial (1,2,4,8 min), `failed` tras 5 intentos. Email vía proveedor del restaurante (PDF adjunto); WhatsApp vía gateway del bot (texto + PNG + PDF). Assets en BunnyCDN del restaurante: `gift-cards/{purchaseToken}/qr-{code}.png|tarjetas.png|recibo.pdf`.
