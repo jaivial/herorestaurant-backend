@@ -2525,14 +2525,17 @@ func (s *Server) handleBOMenuSelectorGet(w http.ResponseWriter, r *http.Request)
 	}
 	defer rows.Close()
 
-	var menus []map[string]any
+	// menu_type is numeric in current schemas and a legacy name (varchar) in
+	// older ones: scan as text and normalize. Always answer an array.
+	menus := []map[string]any{}
 	for rows.Next() {
 		var id int
 		var title string
-		var menuType int
-		if err := rows.Scan(&id, &title, &menuType); err != nil {
+		var menuTypeRaw sql.NullString
+		if err := rows.Scan(&id, &title, &menuTypeRaw); err != nil {
 			continue
 		}
+		menuType := MenuTypeFromAny(menuTypeRaw.String)
 		menus = append(menus, map[string]any{
 			"id":         id,
 			"menu_title": title,
