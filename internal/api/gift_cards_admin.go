@@ -34,6 +34,8 @@ func (s *Server) mountGiftCardsAdmin(r chi.Router) {
 		r.Post("/cards/{id}/unredeem", s.handleBOGiftCardAction("unredeem"))
 		r.Post("/cards/{id}/void", s.handleBOGiftCardAction("void"))
 		r.Get("/stats", s.handleBOGiftStats)
+		r.Post("/uploads", s.handleBOGiftUpload)
+		r.Get("/redemptions", s.handleBOGiftRedemptions)
 	})
 	r.With(s.requireBOSession).Get("/stripe/connect/status", s.handleBOStripeConnectStatus)
 	r.With(s.requireBOSession).Post("/stripe/connect/onboarding", s.handleBOGiftConnectOnboarding)
@@ -143,7 +145,15 @@ func (s *Server) giftOrderView(r *http.Request, rid int, orderID int64) (map[str
 	if err != nil {
 		return nil, err
 	}
-	return map[string]any{"success": true, "order": o, "cards": cards, "deliveries": dels, "events": evs}, nil
+	redeemed := 0
+	for _, c := range cards {
+		if c.Status == "used" {
+			redeemed++
+		}
+	}
+	return map[string]any{"success": true, "order": o, "cards": cards, "deliveries": dels, "events": evs,
+		"customerUrl": s.giftBaseURL(r.Context(), rid) + "/tarjetas-regalo/t/" + o.PurchaseToken,
+		"cardsCount":  len(cards), "redeemedCount": redeemed}, nil
 }
 
 func (s *Server) handleBOGiftOrder(w http.ResponseWriter, r *http.Request) {
@@ -196,13 +206,13 @@ func (s *Server) handleBOGiftOrderRefund(w http.ResponseWriter, r *http.Request)
 		return
 	}
 	if o.StripePaymentIntentID != "" && o.StripePaymentIntentID != "demo" {
-		connect, ok := s.connectReady(r.Context(), rid)
+		accountID, _, ok := s.giftConnect(r.Context(), rid)
 		cli, err := s.platformStripe()
 		if !ok || err != nil {
 			httpx.WriteJSON(w, http.StatusFailedDependency, map[string]any{"success": false, "message": "Stripe no disponible"})
 			return
 		}
-		if err := cli.CreateConnectRefund(r.Context(), connect.AccountID, o.StripePaymentIntentID, "gift_refund_"+o.PurchaseToken); err != nil {
+		if err := cli.CreateConnectRefund(r.Context(), accountID, o.StripePaymentIntentID, "gift_refund_"+o.PurchaseToken); err != nil {
 			httpx.WriteJSON(w, http.StatusFailedDependency, map[string]any{"success": false, "message": "No se pudo reembolsar: " + err.Error()})
 			return
 		}
@@ -340,7 +350,11 @@ func (s *Server) handleBOGiftHolidays(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) giftHolidaysList(w http.ResponseWriter, r *http.Request, rid int) {
 	q := r.URL.Query()
-	list, err := s.giftCards().ListHolidays(r.Context(), rid, q.Get("from"), q.Get("to"))
+	from, to := q.Get("from"), q.Get("to")
+	if y, err := strconv.Atoi(q.Get("year")); err == nil && y > 2000 && y < 2200 {
+		from, to = strconv.Itoa(y)+"-01-01", strconv.Itoa(y)+"-12-31"
+	}
+	list, err := s.giftCards().ListHolidays(r.Context(), rid, from, to)
 	if err != nil {
 		giftWriteErr(w, err)
 		return
