@@ -4,6 +4,8 @@ import (
 	"encoding/json"
 	"strconv"
 	"strings"
+
+	"preactvillacarmen/internal/giftcards"
 )
 
 // Coordination id: wa_bot_gift_cards_v1 (lenient_args) - prod 2026-11-30 22:30:
@@ -25,13 +27,25 @@ var giftCardsBotBoolFields = map[string]bool{
 // decodeGiftCardsBotArgs decodes strictly first and, on failure, retries with
 // coerced scalar types. The returned error is the strict decoder error.
 func decodeGiftCardsBotArgs(input json.RawMessage, a *giftCardsBotArgs) error {
+	_, err := decodeGiftCardsBotArgsRaw(input, a)
+	return err
+}
+
+// decodeGiftCardsBotArgsRaw also returns the (coerced) product JSON exactly as
+// sent, so an edit can be merged over the stored product (only the fields the
+// model sent change).
+func decodeGiftCardsBotArgsRaw(input json.RawMessage, a *giftCardsBotArgs) (json.RawMessage, error) {
 	err := json.Unmarshal(input, a)
 	if err == nil {
-		return nil
+		var only struct {
+			Product json.RawMessage `json:"product"`
+		}
+		_ = json.Unmarshal(input, &only)
+		return only.Product, nil
 	}
 	var raw map[string]any
 	if json.Unmarshal(input, &raw) != nil {
-		return err
+		return nil, err
 	}
 	for _, k := range []string{"product_id", "order_id", "page"} {
 		raw[k] = giftCardsBotCoerceInt(raw[k])
@@ -61,16 +75,42 @@ func decodeGiftCardsBotArgs(input json.RawMessage, a *giftCardsBotArgs) error {
 				ids[i] = giftCardsBotCoerceInt(ids[i])
 			}
 		}
+		if s, ok := p["holidayExceptions"].(string); ok { // "2026-12-25, 2026-12-31" or ""
+			list := []any{}
+			for _, d := range strings.Split(s, ",") {
+				if d = strings.TrimSpace(d); d != "" {
+					list = append(list, d)
+				}
+			}
+			p["holidayExceptions"] = list
+		}
 	}
 	fixed, mErr := json.Marshal(raw)
 	if mErr != nil {
-		return err
+		return nil, err
 	}
 	*a = giftCardsBotArgs{}
 	if json.Unmarshal(fixed, a) != nil {
-		return err
+		return nil, err
 	}
-	return nil
+	var prod json.RawMessage
+	if p, ok := raw["product"]; ok && p != nil {
+		prod, _ = json.Marshal(p)
+	}
+	return prod, nil
+}
+
+// mergeGiftCardsBotProduct overlays the sent product JSON on the stored one:
+// omitted fields (slug, SEO, image, menus…) keep their current value.
+func mergeGiftCardsBotProduct(current giftcards.Product, sent json.RawMessage) (*giftcards.ProductInput, error) {
+	base := giftcards.ProductInput{Product: current}
+	if len(sent) == 0 {
+		return &base, nil
+	}
+	if err := json.Unmarshal(sent, &base); err != nil {
+		return nil, err
+	}
+	return &base, nil
 }
 
 func giftCardsBotCoerceObject(obj map[string]any) {

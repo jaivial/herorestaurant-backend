@@ -79,7 +79,8 @@ func botToolDefsGiftCards() []botToolDef {
 
 func (s *Server) botToolManageGiftCards(ctx context.Context, rid int, msg botWebhookMessage, input json.RawMessage) (string, error) {
 	var a giftCardsBotArgs
-	if err := decodeGiftCardsBotArgs(input, &a); err != nil {
+	productRaw, err := decodeGiftCardsBotArgsRaw(input, &a)
+	if err != nil {
 		botCheckpoint("wa_bot_gift_cards_v1", "restaurant_id=%d decode_error=%q", rid, err.Error())
 		return botJSON(map[string]any{"error": "argumentos ilegibles: " + err.Error() + ". Revisa los tipos (números sin comillas, booleanos true/false, menuIds [id]) y vuelve a llamar."}), nil
 	}
@@ -91,6 +92,18 @@ func (s *Server) botToolManageGiftCards(ctx context.Context, rid int, msg botWeb
 		return botJSON(map[string]any{"error": "no autorizado para gestionar tarjetas regalo desde este chat", "terminal": true}), nil
 	}
 	botCheckpoint("wa_bot_gift_cards_v1", "restaurant_id=%d action=%s", rid, a.Action)
+	if a.Action == "save_product" && a.ProductID > 0 && a.Product != nil {
+		cur, err := s.giftCards().GetProduct(ctx, rid, giftcards.ProductFilter{ID: a.ProductID})
+		if err != nil || cur == nil {
+			return botJSON(map[string]any{"error": "producto no encontrado"}), nil
+		}
+		merged, err := mergeGiftCardsBotProduct(*cur, productRaw)
+		if err != nil {
+			return botJSON(map[string]any{"error": "argumentos ilegibles: " + err.Error()}), nil
+		}
+		a.Product = merged
+		botCheckpoint("wa_bot_gift_cards_v1", "restaurant_id=%d merged_edit product_id=%d slug=%s", rid, a.ProductID, merged.Slug)
+	}
 	if !botGiftCardsWriteActions[a.Action] {
 		v, err := s.botGiftCardsRead(ctx, rid, a)
 		if err != nil {
