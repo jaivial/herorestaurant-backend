@@ -9,6 +9,7 @@ import (
 	"database/sql"
 	"errors"
 	"log"
+	"preactvillacarmen/internal/sqldb"
 	"time"
 )
 
@@ -29,10 +30,50 @@ func withTimeout(ctx context.Context) (context.Context, context.CancelFunc) {
 
 // Service is the gift-card domain entry point.
 type Service struct {
-	DB *sql.DB
+	DB      *sql.DB
+	Dialect sqldb.Dialect
 }
 
-func New(db *sql.DB) *Service { return &Service{DB: db} }
+func New(db *sql.DB, d sqldb.Dialect) *Service { return &Service{DB: db, Dialect: d} }
+
+// Coordination id: gift_cards_v1.pg - explicit per-dialect SQL (no transpiler).
+// q rebinds a statement audited as portable; nq picks the native PG text.
+func (s *Service) q(my string) string { return sqldb.Rebind(s.Dialect, my) }
+
+func (s *Service) nq(my, pg string) string {
+	if s.pg() {
+		return sqldb.Rebind(sqldb.Postgres, pg)
+	}
+	return my
+}
+
+func (s *Service) pg() bool { return s.Dialect == sqldb.Postgres }
+
+// now is MySQL NOW() for these naive DATETIME columns. On PG it is the
+// Madrid wall clock, matching tz.go (every read goes through AsLocal).
+func (s *Service) now() string {
+	if s.pg() {
+		return "(date_trunc('second', statement_timestamp()) AT TIME ZONE 'Europe/Madrid')"
+	}
+	return "NOW()"
+}
+
+// ymd formats a DATE column as YYYY-MM-DD on either dialect.
+func (s *Service) ymd(col string) string {
+	if s.pg() {
+		return "to_char(" + col + ",'YYYY-MM-DD')"
+	}
+	return "DATE_FORMAT(" + col + ",'%Y-%m-%d')"
+}
+
+// wallArg binds a Go time for a naive column as Madrid wall clock on PG
+// (pgx stores the value's wall clock); MySQL keeps the driver behaviour.
+func (s *Service) wallArg(t time.Time) any {
+	if s.pg() {
+		return t.In(Loc)
+	}
+	return t
+}
 
 func logf(format string, args ...any) { log.Printf("["+CoordID+"] "+format, args...) }
 
@@ -193,7 +234,8 @@ func (s *Service) LogEvent(ctx context.Context, ex execer, cardID, orderID *int6
 	if payload == "" {
 		payload = "{}"
 	}
-	if _, err := ex.ExecContext(ctx, `INSERT INTO gift_card_events (gift_card_id, order_id, type, actor, payload) VALUES (?, ?, ?, ?, ?)`, cardID, orderID, typ, actor, payload); err != nil {
+	if _, err := ex.ExecContext(ctx, s.nq(`INSERT INTO gift_card_events (gift_card_id, order_id, type, actor, payload) VALUES (?, ?, ?, ?, ?)`,
+		`INSERT INTO gift_card_events (gift_card_id, order_id, type, actor, payload) VALUES (?, ?, ?, ?, CAST(? AS jsonb))`), cardID, orderID, typ, actor, payload); err != nil {
 		logf("event %s failed: %v", typ, err)
 	}
 }

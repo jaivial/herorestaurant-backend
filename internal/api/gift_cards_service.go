@@ -20,7 +20,7 @@ import (
 	"preactvillacarmen/internal/httpx"
 )
 
-func (s *Server) giftCards() *giftcards.Service { return giftcards.New(s.db) }
+func (s *Server) giftCards() *giftcards.Service { return giftcards.New(s.db, sqlDialect) }
 
 // giftBaseURL is the public origin the QR and links point at.
 func (s *Server) giftBaseURL(ctx context.Context, rid int) string {
@@ -92,9 +92,13 @@ func (s *Server) giftMirrorStripeAccount(ctx context.Context, row *connectAccoun
 	if row == nil {
 		return
 	}
-	if _, err := s.db.ExecContext(ctx, `INSERT INTO restaurant_stripe_accounts (restaurant_id, account_id, charges_enabled, payouts_enabled, details_submitted)
+	if _, err := s.db.ExecContext(ctx, nativeSQL(`INSERT INTO restaurant_stripe_accounts (restaurant_id, account_id, charges_enabled, payouts_enabled, details_submitted)
 		VALUES (?, ?, ?, ?, ?) ON DUPLICATE KEY UPDATE account_id = VALUES(account_id), charges_enabled = VALUES(charges_enabled),
 		payouts_enabled = VALUES(payouts_enabled), details_submitted = VALUES(details_submitted)`,
+		`INSERT INTO restaurant_stripe_accounts (restaurant_id, account_id, charges_enabled, payouts_enabled, details_submitted)
+		VALUES (?, ?, ?, ?, ?) ON CONFLICT (restaurant_id) DO UPDATE SET account_id = EXCLUDED.account_id, charges_enabled = EXCLUDED.charges_enabled,
+		payouts_enabled = EXCLUDED.payouts_enabled, details_submitted = EXCLUDED.details_submitted,
+		updated_at = (date_trunc('second', statement_timestamp()) AT TIME ZONE 'UTC')`),
 		row.RestaurantID, row.AccountID, boolToTinyint(row.ChargesEnabled), boolToTinyint(row.PayoutsEnabled), boolToTinyint(row.DetailsSubmitted)); err != nil {
 		log.Printf("[gift_cards_v1] stripe mirror restaurant=%d: %v", row.RestaurantID, err)
 	}
@@ -103,7 +107,8 @@ func (s *Server) giftMirrorStripeAccount(ctx context.Context, row *connectAccoun
 // openingHoursByDate reads per-day hour overrides (openinghours) for a range.
 func (g giftCapacity) openingHoursByDate(ctx context.Context, rid int, from, to string) map[string][]string {
 	out := map[string][]string{}
-	rows, err := g.s.db.QueryContext(ctx, "SELECT DATE_FORMAT(dateselected,'%Y-%m-%d'), hoursarray FROM openinghours WHERE restaurant_id = ? AND dateselected BETWEEN ? AND ?", rid, from, to)
+	rows, err := g.s.db.QueryContext(ctx, nativeSQL("SELECT DATE_FORMAT(dateselected,'%Y-%m-%d'), hoursarray FROM openinghours WHERE restaurant_id = ? AND dateselected BETWEEN ? AND ?",
+		"SELECT to_char(dateselected,'YYYY-MM-DD'), hoursarray::text FROM openinghours WHERE restaurant_id = ? AND dateselected BETWEEN ? AND ?"), rid, from, to)
 	if err != nil {
 		log.Printf("[gift_cards_v1] opening hours restaurant=%d: %v", rid, err)
 		return out
@@ -170,7 +175,7 @@ func (s *Server) giftConnect(ctx context.Context, rid int) (accountID string, de
 		return row.AccountID, row.Demo, true
 	}
 	var acct string
-	if err := s.db.QueryRowContext(ctx, "SELECT account_id FROM restaurant_stripe_accounts WHERE restaurant_id = ? AND charges_enabled = 1", rid).Scan(&acct); err != nil || acct == "" {
+	if err := s.db.QueryRowContext(ctx, portableSQL("SELECT account_id FROM restaurant_stripe_accounts WHERE restaurant_id = ? AND charges_enabled = 1"), rid).Scan(&acct); err != nil || acct == "" {
 		return "", false, false
 	}
 	return acct, acct == connectDemoAccountID, true
