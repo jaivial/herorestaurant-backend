@@ -3566,3 +3566,15 @@ Tools Forky: gift_cards_products, gift_cards_search_orders, gift_cards_card, gif
 
 ### Envíos
 `gift_card_deliveries` (email siempre; WhatsApp si hay teléfono). Worker cada minuto, backoff exponencial (1,2,4,8 min), `failed` tras 5 intentos. Email vía proveedor del restaurante (PDF adjunto); WhatsApp vía gateway del bot (texto + PNG + PDF). Assets en BunnyCDN del restaurante: `gift-cards/{purchaseToken}/qr-{code}.png|tarjetas.png|recibo.pdf`.
+
+### Cambios ronda de integración (gift_cards_v1.r2)
+- Stripe: success_url `{base}/tarjetas-regalo/pedido/{CHECKOUT_SESSION_ID}`, cancel_url `{base}/tarjetas-regalo/pedido/{CHECKOUT_SESSION_ID}?cancelled=1`.
+- Nuevo `GET /api/gift-cards/qr/{qrToken}` → `{success, card:Card, purchaseToken:null}` (sin PII del comprador; solo recipient/sender/dedication).
+- `GET /api/gift-cards/t/{token}`: `order.receiptPdfUrl`, `order.cardsImageUrl`. `GET /api/gift-cards/orders/{sessionId}`: `deliveries:[{channel,status}]` cuando `paid`.
+- Admin: `POST /api/admin/gift-cards/uploads` (multipart `file` jpg/png/webp ≤8 MB, `kind=product|og`) → `{success,url}` (Bunny del restaurante, `gift-cards/products/`).
+- Admin: `GET /api/admin/gift-cards/redemptions?date=YYYY-MM-DD&page=` → `{success, items:[{cardId,code,productName,people,redeemedAt,redeemedByName,override,reason}], total, page, pageSize:50}`.
+- Admin `GET /orders/{id}`: `customerUrl`, `cardsCount`, `redeemedCount`; cards con `redeemedByName`. `GET /orders`: cada order con `cardsCount`, `redeemedCount`, `deliveries`.
+- `GET /api/admin/holidays?year=YYYY` → `{success, holidays:[{id,date,name,scope,restaurantId,global}]}` (`restaurantId:null` = global).
+- Stripe gating: si no hay cuenta Connect sellada lista, se acepta `restaurant_stripe_accounts.charges_enabled=1` (`acct_demo` = modo demo, pago inmediato).
+- Disponibilidad: si el aforo del calendario no se puede leer, el día cuenta como disponible (se mantienen cierres y festivos).
+- Seed QA local: `backend/scripts/gift_cards_demo_seed.sql`.
