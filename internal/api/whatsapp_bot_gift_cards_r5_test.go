@@ -21,6 +21,10 @@ func TestDecodeGiftCardsBotArgsItemWrapper(t *testing.T) {
 }
 
 func TestBotGiftCardsHolidaySummary(t *testing.T) {
+	var m giftCardsBotArgs
+	if err := decodeGiftCardsBotArgs(json.RawMessage(`{"action":"save_product","product":{"name":"Q","menus":[{"id":"2","name":"Med"}]}}`), &m); err != nil || len(m.Product.Menus) != 1 || m.Product.Menus[0].ID != 2 {
+		t.Fatalf("menus string id: %v %+v", err, m.Product)
+	}
 	if s := botGiftCardsHolidaySummary(&giftcards.Product{AllowHolidays: false, HolidayExceptions: []string{"2026-12-31"}}); !strings.Contains(s, "salvo 2026-12-31") {
 		t.Fatal(s)
 	}
