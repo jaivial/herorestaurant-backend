@@ -168,6 +168,10 @@ func botIsIgnoredMessageType(messageType string) bool {
 func botMediaKindLabel(messageType string) string {
 	t := strings.ToLower(messageType)
 	switch {
+	case t == "conversation" || strings.Contains(t, "text"):
+		// wa_bot_empty_mention_v1: text types are not media (a bare "@bot" in a
+		// group arrives as extendedTextMessage with empty text after stripping).
+		return ""
 	case strings.Contains(t, "contact"):
 		return "una tarjeta de contacto"
 	case strings.Contains(t, "image"):
