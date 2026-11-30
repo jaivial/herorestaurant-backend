@@ -9,7 +9,8 @@ import (
 // DayCapacity is what the restaurant calendar says about one day.
 type DayCapacity struct {
 	Closed bool
-	Free   int // free seats; <0 means unknown (treated as available)
+	Free   int      // free seats; <0 means unknown (treated as available)
+	Hours  []string // bookable times HH:MM (empty = no slots)
 }
 
 // CapacityProvider is implemented by the booking engine (api package).
@@ -85,11 +86,18 @@ func minValidity(products []*Product, today time.Time) time.Time {
 	return today.AddDate(0, m, 0)
 }
 
-// MonthAvailability returns one state per day of month (YYYY-MM).
-func (s *Service) MonthAvailability(ctx context.Context, rid int, cp CapacityProvider, month string, people int, products []*Product) ([]DayState, error) {
-	first, err := time.ParseInLocation("2006-01", month, time.Local)
+// Slot is one bookable time of a day.
+type Slot struct {
+	Time      string `json:"time"`
+	Available bool   `json:"available"`
+}
+
+// MonthAvailability returns one state per day of month (YYYY-MM) plus the
+// time slots of every bookable day (from the restaurant hours).
+func (s *Service) MonthAvailability(ctx context.Context, rid int, cp CapacityProvider, month string, people int, products []*Product) ([]DayState, map[string][]Slot, error) {
+	first, err := time.ParseInLocation("2006-01", month, Loc)
 	if err != nil {
-		return nil, fmt.Errorf("%w: month", ErrInvalid)
+		return nil, nil, fmt.Errorf("%w: month", ErrInvalid)
 	}
 	if people <= 0 {
 		people = 1
@@ -98,44 +106,62 @@ func (s *Service) MonthAvailability(ctx context.Context, rid int, cp CapacityPro
 	caps := map[string]DayCapacity{}
 	if cp != nil {
 		if caps, err = cp.MonthCapacity(ctx, rid, first.Year(), int(first.Month())); err != nil {
-			return nil, err
+			return nil, nil, err
 		}
 	}
 	hol, err := s.blockingHolidays(ctx, rid, first.Format("2006-01-02"), last.Format("2006-01-02"))
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
-	now := time.Now()
-	today := time.Date(now.Year(), now.Month(), now.Day(), 0, 0, 0, 0, time.Local)
+	now := time.Now().In(Loc)
+	today := time.Date(now.Year(), now.Month(), now.Day(), 0, 0, 0, 0, Loc)
 	validUntil := minValidity(products, today)
 	out := make([]DayState, 0, 31)
+	slots := map[string][]Slot{}
 	for d := first; !d.After(last); d = d.AddDate(0, 0, 1) {
 		key := d.Format("2006-01-02")
 		c, ok := caps[key]
 		if !ok {
 			c = DayCapacity{Free: -1}
 		}
-		out = append(out, EvaluateDay(d, today, c, people, validUntil, hol[key], holidayAllowedFor(products, key)))
+		st := EvaluateDay(d, today, c, people, validUntil, hol[key], holidayAllowedFor(products, key))
+		out = append(out, st)
+		if bookableStates[st.State] && len(c.Hours) > 0 {
+			list := make([]Slot, 0, len(c.Hours))
+			for _, h := range c.Hours {
+				list = append(list, Slot{Time: h, Available: !(key == now.Format("2006-01-02") && h <= now.Format("15:04"))})
+			}
+			slots[key] = list
+		}
 	}
-	return out, nil
+	return out, slots, nil
 }
 
-// CheckBookingDate validates a chosen date with the same rules.
-func (s *Service) CheckBookingDate(ctx context.Context, rid int, cp CapacityProvider, date string, people int, products []*Product) error {
+// CheckBookingDate validates a chosen date (and time when slots exist).
+func (s *Service) CheckBookingDate(ctx context.Context, rid int, cp CapacityProvider, date, hhmm string, people int, products []*Product) error {
 	if !isISODate(date) {
 		return fmt.Errorf("%w: fecha", ErrInvalid)
 	}
-	days, err := s.MonthAvailability(ctx, rid, cp, date[:7], people, products)
+	days, slots, err := s.MonthAvailability(ctx, rid, cp, date[:7], people, products)
 	if err != nil {
 		return err
 	}
 	for _, d := range days {
-		if d.Date == date {
-			if !bookableStates[d.State] {
-				return fmt.Errorf("%w: la fecha no está disponible (%s)", ErrInvalid, d.State)
-			}
-			return nil
+		if d.Date != date {
+			continue
 		}
+		if !bookableStates[d.State] {
+			return fmt.Errorf("%w: la fecha no está disponible (%s)", ErrInvalid, d.State)
+		}
+		if list := slots[date]; len(list) > 0 {
+			for _, sl := range list {
+				if sl.Time == hhmm && sl.Available {
+					return nil
+				}
+			}
+			return fmt.Errorf("%w: la hora no está disponible", ErrInvalid)
+		}
+		return nil
 	}
 	return fmt.Errorf("%w: fecha", ErrInvalid)
 }

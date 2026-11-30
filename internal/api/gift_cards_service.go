@@ -5,10 +5,13 @@ package api
 
 import (
 	"context"
+	"database/sql"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"log"
 	"net/http"
+	"net/url"
 	"os"
 	"strings"
 	"time"
@@ -46,14 +49,39 @@ func (g giftCapacity) MonthCapacity(ctx context.Context, rid, year, month int) (
 		out[date] = giftcards.DayCapacity{Free: free}
 	}
 	first := time.Date(year, time.Month(month), 1, 0, 0, 0, 0, time.UTC)
-	closed, _, err := g.s.loadClosedDayOverrides(ctx, rid, first.Format("2006-01-02"), first.AddDate(0, 1, -1).Format("2006-01-02"))
+	from, to := first.Format("2006-01-02"), first.AddDate(0, 1, -1).Format("2006-01-02")
+	closed, opened, err := g.s.loadClosedDayOverrides(ctx, rid, from, to)
 	if err != nil {
 		return nil, err
 	}
+	isClosed, isOpened := map[string]bool{}, map[string]bool{}
 	for _, d := range closed {
-		c := out[d]
-		c.Closed = true
-		out[d] = c
+		isClosed[d] = true
+	}
+	for _, d := range opened {
+		isOpened[d] = true
+	}
+	defaultHours, weekdayOpen := giftDefaultSlots(), map[string]bool(nil)
+	if def, err := g.s.loadReservationDefaults(ctx, rid); err == nil {
+		weekdayOpen = def.WeekdayOpen
+		if h := mergeHoursByMode(def.OpeningMode, def.MorningHours, def.NightHours); len(h) > 0 {
+			defaultHours = h
+		}
+	}
+	perDate := g.openingHoursByDate(ctx, rid, from, to)
+	for d := first; d.Month() == first.Month(); d = d.AddDate(0, 0, 1) {
+		key := d.Format("2006-01-02")
+		c, ok := out[key]
+		if !ok {
+			c = giftcards.DayCapacity{Free: -1}
+		}
+		wd := strings.ToLower(d.Weekday().String())
+		c.Closed = isClosed[key] || (weekdayOpen != nil && !weekdayOpen[wd] && !isOpened[key])
+		c.Hours = defaultHours
+		if h := perDate[key]; len(h) > 0 {
+			c.Hours = h
+		}
+		out[key] = c
 	}
 	return out, nil
 }
@@ -70,6 +98,62 @@ func (s *Server) giftMirrorStripeAccount(ctx context.Context, row *connectAccoun
 		row.RestaurantID, row.AccountID, boolToTinyint(row.ChargesEnabled), boolToTinyint(row.PayoutsEnabled), boolToTinyint(row.DetailsSubmitted)); err != nil {
 		log.Printf("[gift_cards_v1] stripe mirror restaurant=%d: %v", row.RestaurantID, err)
 	}
+}
+
+// openingHoursByDate reads per-day hour overrides (openinghours) for a range.
+func (g giftCapacity) openingHoursByDate(ctx context.Context, rid int, from, to string) map[string][]string {
+	out := map[string][]string{}
+	rows, err := g.s.db.QueryContext(ctx, "SELECT DATE_FORMAT(dateselected,'%Y-%m-%d'), hoursarray FROM openinghours WHERE restaurant_id = ? AND dateselected BETWEEN ? AND ?", rid, from, to)
+	if err != nil {
+		log.Printf("[gift_cards_v1] opening hours restaurant=%d: %v", rid, err)
+		return out
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var d string
+		var raw sql.NullString
+		if rows.Scan(&d, &raw) == nil && raw.Valid {
+			var h []string
+			if json.Unmarshal([]byte(raw.String), &h) == nil {
+				out[d] = h
+			}
+		}
+	}
+	return out
+}
+
+// giftDefaultSlots: GIFT_CARD_DEFAULT_SLOTS="13:30,14:00,...,21:30" when the
+// restaurant has no hours configured (lunch + dinner by default).
+func giftDefaultSlots() []string {
+	raw := strings.TrimSpace(os.Getenv("GIFT_CARD_DEFAULT_SLOTS"))
+	if raw == "" {
+		raw = "13:30,14:00,14:30,15:00,20:30,21:00,21:30"
+	}
+	out := []string{}
+	for _, h := range strings.Split(raw, ",") {
+		if h = strings.TrimSpace(h); len(h) == 5 {
+			out = append(out, h)
+		}
+	}
+	return out
+}
+
+// giftReturnBaseURL extends checkoutReturnBaseURL for local dev: a
+// localhost/127.0.0.1 Origin is trusted only when the request itself hits a
+// local host (Vite proxy), so production never redirects to localhost.
+func (s *Server) giftReturnBaseURL(r *http.Request, rid int) string {
+	origin := strings.TrimRight(strings.TrimSpace(r.Header.Get("Origin")), "/")
+	if u, err := url.Parse(origin); err == nil && (u.Scheme == "http" || u.Scheme == "https") && giftIsLocalHost(u.Hostname()) &&
+		giftIsLocalHost(stripPort(r.Host)) && giftIsLocalHost(stripPort(firstForwardedHost(r))) {
+		log.Printf("[gift_cards_v1] return_url source=local_origin base=%s", origin)
+		return origin
+	}
+	return s.checkoutReturnBaseURL(r, rid)
+}
+
+func giftIsLocalHost(h string) bool {
+	h = strings.Trim(strings.ToLower(h), "[]")
+	return h == "localhost" || h == "127.0.0.1" || h == "::1"
 }
 
 // giftStripeReady gates the whole public feature on Connect charges.
@@ -148,11 +232,14 @@ func (s *Server) giftEnsureAssets(ctx context.Context, rid int, o *giftcards.Ord
 		return nil, nil, err
 	}
 	if !s.bunnyConfigured(ctx, rid) {
+		for _, c := range cards { // persist the backend-rendered fallback URL
+			_ = svc.SetCardQRImage(ctx, c.ID, giftcards.QRImagePath(c.QRToken))
+		}
 		return pdf, summary, nil
 	}
 	dir := "gift-cards/" + o.PurchaseToken + "/"
 	for _, c := range cards {
-		if c.QRImageURL != "" {
+		if c.QRImageURL != "" && c.QRImageURL != giftcards.QRImagePath(c.QRToken) {
 			continue
 		}
 		if b, err := giftcards.QRPNG(c.QRURL, 512); err == nil && s.bunnyPut(ctx, rid, dir+"qr-"+c.Code+".png", b, "image/png") == nil {
