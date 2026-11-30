@@ -116,12 +116,12 @@ func (s *Server) handleGiftCardsAvailability(w http.ResponseWriter, r *http.Requ
 		giftWriteErr(w, err)
 		return
 	}
-	days, err := s.giftCards().MonthAvailability(r.Context(), rid, giftCapacity{s}, q.Get("month"), people, products)
+	days, slots, err := s.giftCards().MonthAvailability(r.Context(), rid, giftCapacity{s}, q.Get("month"), people, products)
 	if err != nil {
 		giftWriteErr(w, err)
 		return
 	}
-	httpx.WriteJSON(w, http.StatusOK, map[string]any{"success": true, "days": days})
+	httpx.WriteJSON(w, http.StatusOK, map[string]any{"success": true, "days": days, "slots": slots})
 }
 
 func (s *Server) handleGiftCardsCheckout(w http.ResponseWriter, r *http.Request) {
@@ -145,7 +145,7 @@ func (s *Server) handleGiftCardsCheckout(w http.ResponseWriter, r *http.Request)
 		return
 	}
 	accountID, demo, _ := s.giftConnect(r.Context(), rid)
-	base := s.checkoutReturnBaseURL(r, rid)
+	base := s.giftReturnBaseURL(r, rid)
 	successURL := base + "/tarjetas-regalo/pedido/{CHECKOUT_SESSION_ID}"
 	cancelURL := base + "/tarjetas-regalo/pedido/{CHECKOUT_SESSION_ID}?cancelled=1"
 	if demo {
@@ -272,6 +272,10 @@ func (s *Server) handleGiftCardsPurchase(w http.ResponseWriter, r *http.Request)
 // handleGiftCardsQR is the public landing of a scanned QR: card data only
 // (recipient/sender/dedication), never buyer PII nor the purchase token.
 func (s *Server) handleGiftCardsQR(w http.ResponseWriter, r *http.Request) {
+	if tok, isPNG := strings.CutSuffix(chi.URLParam(r, "qrToken"), ".png"); isPNG {
+		s.giftServeQRPNG(w, r, tok)
+		return
+	}
 	rid, ok := s.giftPublicTenant(w, r)
 	if !ok {
 		return
@@ -359,4 +363,27 @@ func (s *Server) giftHandleStripeEvent(ctx context.Context, ev *integrations.Eve
 		return true
 	}
 	return false
+}
+
+// giftServeQRPNG renders a card QR on the fly: fallback for qr_image_url when
+// the tenant has no BunnyCDN (local/dev). Only the QR of an existing card.
+func (s *Server) giftServeQRPNG(w http.ResponseWriter, r *http.Request, token string) {
+	rid, ok := restaurantIDFromContext(r.Context())
+	if !ok {
+		http.NotFound(w, r)
+		return
+	}
+	c, err := s.giftCards().CardByQR(r.Context(), rid, s.giftBaseURL(r.Context(), rid), token)
+	if err != nil {
+		http.NotFound(w, r)
+		return
+	}
+	b, err := giftcards.QRPNG(c.QRURL, 512)
+	if err != nil {
+		http.Error(w, "qr", http.StatusInternalServerError)
+		return
+	}
+	w.Header().Set("Content-Type", "image/png")
+	w.Header().Set("Cache-Control", "public, max-age=86400")
+	_, _ = w.Write(b)
 }

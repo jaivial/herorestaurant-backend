@@ -79,3 +79,6 @@ INSERT INTO gift_card_events (gift_card_id, order_id, type, actor, payload, crea
 ((SELECT id FROM gift_cards WHERE code = 'VC-DEMO-0002'), NULL, 'redeemed', 'bo:1', '{"reason":""}', NOW() - INTERVAL 3 DAY),
 ((SELECT id FROM gift_cards WHERE code = 'VC-DEMO-0001'), NULL, 'redeemed_override', 'bo:1', '{"reason":"Cliente sin reserva, mesa libre"}', NOW() - INTERVAL 2 HOUR);
 
+
+-- QR PNG: sin Bunny en local se sirve desde el backend (GET /api/gift-cards/qr/{token}.png).
+UPDATE gift_cards SET qr_image_url = CONCAT('/api/gift-cards/qr/', qr_token, '.png') WHERE code LIKE 'VC-DEMO-%' AND qr_image_url = '';

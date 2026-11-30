@@ -20,6 +20,9 @@ const cardFrom = ` FROM gift_cards c JOIN gift_card_orders o ON o.id = c.order_i
 // QRURL is what the QR encodes: https://{host}/gc/v/{qrToken}.
 func QRURL(baseURL, token string) string { return strings.TrimRight(baseURL, "/") + "/gc/v/" + token }
 
+// QRImagePath is the backend-rendered QR PNG (relative, same-origin /api).
+func QRImagePath(token string) string { return "/api/gift-cards/qr/" + token + ".png" }
+
 func scanCard(sc scanner, baseURL string) (*Card, error) {
 	var c Card
 	var redeemedAt sql.NullTime
@@ -28,7 +31,11 @@ func scanCard(sc scanner, baseURL string) (*Card, error) {
 		&c.SenderName, &c.Dedication, &c.RedeemedByName); err != nil {
 		return nil, err
 	}
+	c.expires = AsLocal(c.expires)
 	c.RedeemedAt, c.ExpiresAt, c.QRURL, c.Menus = fmtTimePtr(redeemedAt), c.expires.Format(time.RFC3339), QRURL(baseURL, c.QRToken), []string{}
+	if c.QRImageURL == "" {
+		c.QRImageURL = QRImagePath(c.QRToken)
+	}
 	c.Status = cardStatus(&c, time.Now())
 	return &c, nil
 }
@@ -153,7 +160,7 @@ func (s *Service) OrderDetail(ctx context.Context, rid int, orderID int64) ([]De
 			if cid.Valid {
 				e.GiftCardID = &cid.Int64
 			}
-			e.CreatedAt = at.Format(time.RFC3339)
+			e.CreatedAt = FmtTime(at)
 			evs = append(evs, e)
 		}
 	}
