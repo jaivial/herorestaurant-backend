@@ -39,7 +39,9 @@ func (s *Service) Scan(ctx context.Context, rid int, baseURL, token string, menu
 	case "pending_payment":
 		res.Result = "pending_payment"
 	case "voided":
-		res.Result = "not_found"
+		// The card exists: say it is voided, not "not found" (QA prod 2026-12-01).
+		// Clients without the "voided" view fall back to their not_found view.
+		res.Result = "voided"
 	case "used":
 		res.Result = "already_used"
 	case "expired":
