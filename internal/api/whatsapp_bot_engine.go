@@ -211,6 +211,7 @@ func (s *Server) botRunAgentLoopWith(ctx context.Context, call botModelCaller, s
 		maxIter = 0
 	}
 	guard := newBotLoopGuard()
+	call = botCallWithDegenerateGuard(call)
 
 	result := botLoopResult{}
 	msgs := append([]botMessage{}, messages...)
