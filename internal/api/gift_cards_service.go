@@ -34,7 +34,9 @@ func (g giftCapacity) MonthCapacity(ctx context.Context, rid, year, month int) (
 	out := map[string]giftcards.DayCapacity{}
 	avail, err := g.s.buildMonthAvailability(ctx, rid, year, month)
 	if err != nil {
-		return nil, err
+		// Capacity unknown (Free=-1) degrades to "available"; closures still apply.
+		log.Printf("[gift_cards_v1] capacity restaurant=%d %d-%02d unavailable: %v", rid, year, month, err)
+		avail = nil
 	}
 	for date, v := range avail {
 		free := -1
@@ -72,8 +74,22 @@ func (s *Server) giftMirrorStripeAccount(ctx context.Context, row *connectAccoun
 
 // giftStripeReady gates the whole public feature on Connect charges.
 func (s *Server) giftStripeReady(ctx context.Context, rid int) bool {
-	_, ok := s.connectReady(ctx, rid)
+	_, _, ok := s.giftConnect(ctx, rid)
 	return ok
+}
+
+// giftConnect resolves the tenant's connected account. The sealed Connect row
+// wins; restaurant_stripe_accounts (charges_enabled=1) is the fallback used by
+// local/demo seeds without BACKOFFICE_VAULT_KEY. account "acct_demo" = demo.
+func (s *Server) giftConnect(ctx context.Context, rid int) (accountID string, demo, ok bool) {
+	if row, ready := s.connectReady(ctx, rid); ready {
+		return row.AccountID, row.Demo, true
+	}
+	var acct string
+	if err := s.db.QueryRowContext(ctx, "SELECT account_id FROM restaurant_stripe_accounts WHERE restaurant_id = ? AND charges_enabled = 1", rid).Scan(&acct); err != nil || acct == "" {
+		return "", false, false
+	}
+	return acct, acct == connectDemoAccountID, true
 }
 
 func giftWriteErr(w http.ResponseWriter, err error) {

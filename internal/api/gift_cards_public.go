@@ -26,6 +26,7 @@ func (s *Server) mountGiftCardsPublic(r chi.Router) {
 	r.Post("/gift-cards/recover", s.handleGiftCardsRecover)
 	r.Get("/gift-cards/orders/{sessionId}", s.handleGiftCardsOrderStatus)
 	r.Get("/gift-cards/t/{token}", s.handleGiftCardsPurchase)
+	r.Get("/gift-cards/qr/{qrToken}", s.handleGiftCardsQR)
 	r.Get("/gift-cards/{slug}", s.handleGiftCardsProduct)
 }
 
@@ -143,11 +144,11 @@ func (s *Server) handleGiftCardsCheckout(w http.ResponseWriter, r *http.Request)
 		giftWriteErr(w, err)
 		return
 	}
-	connect, _ := s.connectReady(r.Context(), rid)
+	accountID, demo, _ := s.giftConnect(r.Context(), rid)
 	base := s.checkoutReturnBaseURL(r, rid)
-	successURL := base + "/tarjetas-regalo/compra-completada?session_id={CHECKOUT_SESSION_ID}"
-	cancelURL := base + "/tarjetas-regalo?pago=cancelado"
-	if connect.Demo {
+	successURL := base + "/tarjetas-regalo/pedido/{CHECKOUT_SESSION_ID}"
+	cancelURL := base + "/tarjetas-regalo/pedido/{CHECKOUT_SESSION_ID}?cancelled=1"
+	if demo {
 		sessionID := "demo_" + o.PurchaseToken
 		_ = svc.AttachSession(r.Context(), o.ID, sessionID)
 		if err := s.giftFulfill(r.Context(), rid, o.ID, "demo"); err != nil {
@@ -167,7 +168,7 @@ func (s *Server) handleGiftCardsCheckout(w http.ResponseWriter, r *http.Request)
 		names = append(names, fmt.Sprintf("%dx %s", it.Quantity, it.ProductName))
 	}
 	sess, err := cli.CreateConnectCheckout(r.Context(), integrations.ConnectCheckout{
-		Account: connect.AccountID, AmountCents: int64(o.TotalCents), FeeCents: s.connectFeeFor(r.Context(), rid).applicationFeeCents(int64(o.TotalCents)),
+		Account: accountID, AmountCents: int64(o.TotalCents), FeeCents: s.connectFeeFor(r.Context(), rid).applicationFeeCents(int64(o.TotalCents)),
 		Currency: strings.ToLower(o.Currency), Description: "Tarjetas regalo · " + strings.Join(names, ", "),
 		SuccessURL: successURL, CancelURL: cancelURL, CustomerEmail: o.BuyerEmail,
 		ExpiresAtUnix: time.Now().Add(31 * time.Minute).Unix(), IdempotencyKey: "gift_" + o.PurchaseToken,
@@ -190,7 +191,7 @@ func (s *Server) giftVerifySession(ctx context.Context, rid int, o *giftcards.Or
 	if o.Status != "pending" || o.StripeSessionID == "" || strings.HasPrefix(o.StripeSessionID, "demo_") {
 		return nil
 	}
-	connect, ok := s.connectReady(ctx, rid)
+	accountID, _, ok := s.giftConnect(ctx, rid)
 	if !ok {
 		return fmt.Errorf("stripe no listo")
 	}
@@ -198,7 +199,7 @@ func (s *Server) giftVerifySession(ctx context.Context, rid int, o *giftcards.Or
 	if err != nil {
 		return err
 	}
-	sess, err := cli.RetrieveConnectCheckout(ctx, connect.AccountID, o.StripeSessionID)
+	sess, err := cli.RetrieveConnectCheckout(ctx, accountID, o.StripeSessionID)
 	if err != nil {
 		return err
 	}
@@ -230,6 +231,12 @@ func (s *Server) handleGiftCardsOrderStatus(w http.ResponseWriter, r *http.Reque
 	out := map[string]any{"success": true, "status": o.Status}
 	if o.Status == "paid" {
 		out["purchaseToken"] = o.PurchaseToken
+		dels, _, _ := svc.OrderDetail(r.Context(), rid, o.ID)
+		list := make([]map[string]string, 0, len(dels))
+		for _, d := range dels {
+			list = append(list, map[string]string{"channel": d.Channel, "status": d.Status})
+		}
+		out["deliveries"] = list
 	}
 	httpx.WriteJSON(w, http.StatusOK, out)
 }
@@ -257,8 +264,25 @@ func (s *Server) handleGiftCardsPurchase(w http.ResponseWriter, r *http.Request)
 		}
 	}
 	httpx.WriteJSON(w, http.StatusOK, map[string]any{"success": true,
-		"order": map[string]any{"number": o.Number, "createdAt": o.CreatedAt, "buyerName": o.BuyerName, "peopleTotal": o.PeopleTotal, "totalCents": o.TotalCents, "currency": o.Currency},
+		"order": map[string]any{"number": o.Number, "createdAt": o.CreatedAt, "buyerName": o.BuyerName, "peopleTotal": o.PeopleTotal, "totalCents": o.TotalCents, "currency": o.Currency,
+			"receiptPdfUrl": o.ReceiptPDFURL, "cardsImageUrl": o.CardsImageURL},
 		"cards": cards, "conditionsMd": conditions})
+}
+
+// handleGiftCardsQR is the public landing of a scanned QR: card data only
+// (recipient/sender/dedication), never buyer PII nor the purchase token.
+func (s *Server) handleGiftCardsQR(w http.ResponseWriter, r *http.Request) {
+	rid, ok := s.giftPublicTenant(w, r)
+	if !ok {
+		return
+	}
+	c, err := s.giftCards().CardByQR(r.Context(), rid, s.giftBaseURL(r.Context(), rid), chi.URLParam(r, "qrToken"))
+	if err != nil {
+		giftWriteErr(w, err)
+		return
+	}
+	c.RedeemedByName = ""
+	httpx.WriteJSON(w, http.StatusOK, map[string]any{"success": true, "card": c, "purchaseToken": nil})
 }
 
 // handleGiftCardsRecover re-sends paid orders by email; never leaks existence.
