@@ -57,7 +57,7 @@ func botToolDefsGiftCards() []botToolDef {
 			"Lecturas (respuesta inmediata): list_products (all=true incluye inactivos), get_product (product_id: detalle, condiciones, menús, SEO), " +
 			"search_orders (q, email, phone, code, status), get_order (order_id: tarjetas y envíos), card_status (code), stats (vendidas e ingresos 30 días, pendientes de canje, canjeadas hoy y este mes), " +
 			"redemptions (date YYYY-MM-DD opcional), holidays (from, to). " +
-			"Escrituras (propuesta con código 'OK <código>' salvo escritura directa): save_product (product; sin product_id crea, con product_id edita mandando el producto COMPLETO: lee antes get_product), " +
+			"Escrituras (propuesta con código 'OK <código>' salvo escritura directa): save_product (product; sin product_id crea; con product_id edita y basta mandar SOLO los campos que cambian, p. ej. {\"conditionsMd\": \"…\"}: el resto, slug incluido, se conserva), " +
 			"set_product_active (product_id, active), redeem / unredeem / void_card (code, reason), void_order (order_id: anula las no canjeadas), resend (order_id, channel email|whatsapp).",
 		InputSchema: botSchema(`{"type":"object","properties":{
 			"action":{"type":"string","enum":["list_products","get_product","search_orders","get_order","card_status","stats","redemptions","holidays","save_product","set_product_active","redeem","unredeem","void_card","void_order","resend"]},

@@ -60,6 +60,8 @@ func decodeGiftCardsBotArgsRaw(input json.RawMessage, a *giftCardsBotArgs) (json
 		giftCardsBotCoerceObject(p)
 		if seo, ok := p["seo"].(map[string]any); ok {
 			giftCardsBotCoerceObject(seo)
+		} else if _, has := p["seo"]; has {
+			delete(p, "seo") // a string/array seo is unusable; the merge keeps the stored one
 		}
 		if menus, ok := p["menus"].([]any); ok {
 			kept := []any{}
@@ -72,7 +74,17 @@ func decodeGiftCardsBotArgsRaw(input json.RawMessage, a *giftCardsBotArgs) (json
 		}
 		if ids, ok := p["menuIds"].([]any); ok {
 			for i := range ids {
+				if m, isObj := ids[i].(map[string]any); isObj { // [{id:3,name:…}]
+					ids[i] = m["id"]
+				}
 				ids[i] = giftCardsBotCoerceInt(ids[i])
+			}
+		}
+		if list, ok := p["holidayExceptions"].([]any); ok {
+			for i := range list {
+				if m, isObj := list[i].(map[string]any); isObj { // [{date:"2026-12-25"}]
+					list[i] = m["date"]
+				}
 			}
 		}
 		if s, ok := p["holidayExceptions"].(string); ok { // "2026-12-25, 2026-12-31" or ""
@@ -90,8 +102,8 @@ func decodeGiftCardsBotArgsRaw(input json.RawMessage, a *giftCardsBotArgs) (json
 		return nil, err
 	}
 	*a = giftCardsBotArgs{}
-	if json.Unmarshal(fixed, a) != nil {
-		return nil, err
+	if err2 := json.Unmarshal(fixed, a); err2 != nil {
+		return nil, err2 // what is still wrong after coercion
 	}
 	var prod json.RawMessage
 	if p, ok := raw["product"]; ok && p != nil {
