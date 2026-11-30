@@ -79,8 +79,9 @@ func botToolDefsGiftCards() []botToolDef {
 
 func (s *Server) botToolManageGiftCards(ctx context.Context, rid int, msg botWebhookMessage, input json.RawMessage) (string, error) {
 	var a giftCardsBotArgs
-	if err := json.Unmarshal(input, &a); err != nil {
-		return botJSON(map[string]any{"error": "argumentos ilegibles"}), nil
+	if err := decodeGiftCardsBotArgs(input, &a); err != nil {
+		botCheckpoint("wa_bot_gift_cards_v1", "restaurant_id=%d decode_error=%q", rid, err.Error())
+		return botJSON(map[string]any{"error": "argumentos ilegibles: " + err.Error() + ". Revisa los tipos (números sin comillas, booleanos true/false, menuIds [id]) y vuelve a llamar."}), nil
 	}
 	a.Action = strings.ToLower(strings.TrimSpace(a.Action))
 	a.Code = strings.ToUpper(strings.TrimSpace(a.Code))
