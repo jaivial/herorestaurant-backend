@@ -105,6 +105,8 @@ func botToolDefsPrivilegedControl() []botToolDef {
 	defs = append(defs, botToolDefsInvoice()...)
 	// Coordination id: special_date_whatsapp_only_v1 - «Reservas solo por WhatsApp».
 	defs = append(defs, botToolDefsSpecialDateWhatsAppOnly()...)
+	// Coordination id: wa_bot_gift_cards_v1 - gift cards (/app/tarjetas-regalo).
+	defs = append(defs, botToolDefsGiftCards()...)
 	return defs
 }
 

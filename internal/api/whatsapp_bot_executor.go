@@ -201,6 +201,9 @@ func (s *Server) botExecuteTool(ctx context.Context, restaurantID int, msg botWe
 	case "manage_special_date_whatsapp_only":
 		return s.botToolManageSpecialDateWhatsAppOnly(ctx, restaurantID, msg, input)
 	// Coordination id: wa_bot_invoice_v1 - invoices of /app/facturas.
+	// Coordination id: wa_bot_gift_cards_v1 - gift cards of /app/tarjetas-regalo.
+	case "manage_gift_cards":
+		return s.botToolManageGiftCards(ctx, restaurantID, msg, input)
 	case "manage_invoice":
 		return s.botToolManageInvoice(ctx, restaurantID, msg, input)
 	// Coordination id: wa_bot_admin_reads_v1 - read-only staff group tools;
