@@ -66,7 +66,8 @@ func decodeGiftCardsBotArgsRaw(input json.RawMessage, a *giftCardsBotArgs) (json
 		if menus, ok := p["menus"].([]any); ok {
 			kept := []any{}
 			for _, m := range menus {
-				if _, isObj := m.(map[string]any); isObj {
+				if obj, isObj := m.(map[string]any); isObj {
+					obj["id"] = giftCardsBotCoerceInt(obj["id"]) // {"id":"2"}
 					kept = append(kept, m)
 				}
 			}
