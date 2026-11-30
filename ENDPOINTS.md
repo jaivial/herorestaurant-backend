@@ -3578,3 +3578,9 @@ Tools Forky: gift_cards_products, gift_cards_search_orders, gift_cards_card, gif
 - Stripe gating: si no hay cuenta Connect sellada lista, se acepta `restaurant_stripe_accounts.charges_enabled=1` (`acct_demo` = modo demo, pago inmediato).
 - Disponibilidad: si el aforo del calendario no se puede leer, el día cuenta como disponible (se mantienen cierres y festivos).
 - Seed QA local: `backend/scripts/gift_cards_demo_seed.sql`.
+
+### Cambios QA round-1 (gift_cards_v1.r3)
+- Fechas: todas en RFC3339 con offset de Europe/Madrid (`+01:00`/`+02:00`), las mismas en público y en admin (`giftcards.FmtTime`).
+- `GET /api/gift-cards/availability` devuelve `slots:{[date]:[{time,available}]}` en los días reservables. Las horas salen de `openinghours` (por fecha) → horario por defecto del restaurante → env `GIFT_CARD_DEFAULT_SLOTS` (por defecto `13:30,14:00,14:30,15:00,20:30,21:00,21:30`). Los días de la semana cerrados en la configuración salen como `closed`. El checkout valida la hora si el día tiene slots.
+- Return URL de Stripe: un Origin `localhost`/`127.0.0.1` solo se acepta si la petición también llega a un host local (dev con el proxy de Vite). En prod se sigue usando el dominio del restaurante.
+- `GET /api/gift-cards/qr/{qrToken}.png` → PNG del QR, generado al vuelo. Es el fallback de `qr_image_url` cuando el restaurante no tiene Bunny.
