@@ -110,7 +110,7 @@ func (s *Service) PrepareOrder(ctx context.Context, rid int, cp CapacityProvider
 		if !allowDate {
 			return nil, nil, invalid("este producto no permite elegir fecha")
 		}
-		if err := s.CheckBookingDate(ctx, rid, cp, req.Booking.Date, o.PeopleTotal, products); err != nil {
+		if err := s.CheckBookingDate(ctx, rid, cp, req.Booking.Date, clip(req.Booking.Time, 5), o.PeopleTotal, products); err != nil {
 			return nil, nil, err
 		}
 		o.BookingDate, o.BookingTime = req.Booking.Date, clip(req.Booking.Time, 5)
@@ -179,7 +179,7 @@ func scanOrder(sc scanner) (*Order, error) {
 		&o.CardsCount, &o.RedeemedCount); err != nil {
 		return nil, err
 	}
-	o.Number, o.PaidAt, o.CreatedAt = OrderNumber(o.ID), fmtTimePtr(paid), created.Format(time.RFC3339)
+	o.Number, o.PaidAt, o.CreatedAt = OrderNumber(o.ID), fmtTimePtr(paid), FmtTime(created)
 	return &o, nil
 }
 
@@ -362,7 +362,7 @@ func (s *Service) Redemptions(ctx context.Context, rid int, date string, page in
 			return nil, 0, err
 		}
 		if at.Valid {
-			r.RedeemedAt = at.Time.Format(time.RFC3339)
+			r.RedeemedAt = FmtTime(at.Time)
 		}
 		out = append(out, r)
 	}

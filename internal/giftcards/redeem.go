@@ -46,7 +46,7 @@ func (s *Service) Scan(ctx context.Context, rid int, baseURL, token string, menu
 		res.Result = "expired"
 	default:
 		res.Result = "valid"
-		today := time.Now().Format("2006-01-02")
+		today := time.Now().In(Loc).Format("2006-01-02")
 		if hol, _ := s.blockingHolidays(ctx, rid, today, today); hol[today] != "" && p != nil && !holidayAllowedFor([]*Product{p}, today) {
 			res.Result, res.Rules["holidayName"] = "holiday_not_allowed", hol[today]
 		} else if menuID > 0 && p != nil && len(p.Menus) > 0 && !hasMenu(p.Menus, menuID) {
@@ -161,6 +161,7 @@ func (s *Service) mutateCard(ctx context.Context, rid int, cardID int64, fn func
 	if err != nil {
 		return false, err
 	}
+	c.expires = AsLocal(c.expires)
 	noop, typ, err := fn(tx, &c)
 	if err != nil || noop {
 		return noop, err

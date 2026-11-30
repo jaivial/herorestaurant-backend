@@ -188,14 +188,6 @@ func nullStr(ns sql.NullString) string {
 	return ""
 }
 
-func fmtTimePtr(nt sql.NullTime) *string {
-	if !nt.Valid {
-		return nil
-	}
-	v := nt.Time.Format(time.RFC3339)
-	return &v
-}
-
 // Event records an audit row; failures are logged, never fatal.
 func (s *Service) LogEvent(ctx context.Context, ex execer, cardID, orderID *int64, typ, actor string, payload string) {
 	if payload == "" {
