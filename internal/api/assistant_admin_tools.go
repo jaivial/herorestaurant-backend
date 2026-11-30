@@ -277,8 +277,27 @@ func (s *Server) assistantAdminCatalog(ctx context.Context, _ int, input json.Ra
 		end = total
 	}
 	log.Printf("forky.admin.catalog coord=%s q=%q total=%d", forkyAdminCoord, in.Q, total)
+	hint := "Usa admin_describe para ver parámetros y admin_call para ejecutar."
+	if forkyGiftQuery(in.Q) {
+		// wa_bot_gift_cards_v1: gift cards are not panel ops of this catalog.
+		hint = "TARJETAS REGALO: no están en este catálogo; usa manage_gift_cards (WhatsApp) o gift_cards_* (Forky). " + hint
+	}
 	return botJSON(map[string]any{"tool": "admin_catalog", "total": total, "offset": in.Offset, "operations": rows[in.Offset:end],
-		"sections": sections, "hint": "Usa admin_describe para ver parámetros y admin_call para ejecutar."}), nil
+		"sections": sections, "hint": hint}), nil
+}
+
+// forkyGiftQuery reports whether a catalog search is about gift cards.
+func forkyGiftQuery(q string) bool {
+	q = forkyFold(q)
+	if q == "" {
+		return false
+	}
+	for _, w := range []string{"regalo", "gift", "tarjeta", "vale", "canje", "bono", "qr", "voucher"} {
+		if strings.Contains(q, w) {
+			return true
+		}
+	}
+	return false
 }
 
 func (s *Server) assistantAdminDescribe(ctx context.Context, _ int, input json.RawMessage) (string, error) {

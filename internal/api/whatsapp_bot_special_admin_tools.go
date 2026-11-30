@@ -1153,6 +1153,10 @@ func (s *Server) botSpecialAdminExecute(ctx context.Context, rid int, msg botWeb
 		// the apply result, never a rollback of the claim.
 		return s.botBookingResendExecute(ctx, tx, rid, msg, p)
 	}
+	if p.Op == botGiftCardsOp {
+		// Coordination id: wa_bot_gift_cards_v1 - claim commits before the write.
+		return s.botGiftCardsExecute(ctx, tx, rid, p)
+	}
 	if p.Op == "invoice" {
 		// Coordination id: wa_bot_invoice_v1 - the claim commits BEFORE the
 		// write (see botInvoiceExecute); msg is the chat the PDF goes back to.
