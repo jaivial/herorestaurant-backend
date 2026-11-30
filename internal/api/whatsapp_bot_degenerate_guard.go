@@ -15,8 +15,8 @@ import (
 const botDegenerateFallbackText = "Perdona, no he podido generar una respuesta clara. ¿Me lo puedes repetir?"
 
 // botTextDegenerate reports a reply stuck in a token loop: the same word
-// repeated 6+ times in a row, or one word (3+ letters) making up over 40 % of
-// a 20+ word text.
+// repeated 6+ times in a row, or one word (3+ letters) making up over 60 % of
+// a 20+ word text (lists like "Mesa 1, Mesa 2…" stay around 50 %).
 func botTextDegenerate(text string) bool {
 	words := strings.FieldsFunc(strings.ToLower(text), func(r rune) bool {
 		return !unicode.IsLetter(r) && !unicode.IsDigit(r)
@@ -43,7 +43,7 @@ func botTextDegenerate(text string) bool {
 			top = counts[w]
 		}
 	}
-	return len(words) >= 20 && top*10 > len(words)*4
+	return len(words) >= 20 && top*10 > len(words)*6
 }
 
 // botResponseDegenerate judges only text-only replies; a reply that asks for a

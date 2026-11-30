@@ -13,6 +13,7 @@ func TestBotTextDegenerate(t *testing.T) {
 		"Solo hay una tarjeta activa: «Menú de grupo Level · 1 persona», 40 €.":     false,
 		"- Menú del día\n- Menú fin de semana\n- Menú de grupos\n- Menú de Navidad": false,
 		"ok": false,
+		"Mesa 1, Mesa 2, Mesa 3, Mesa 4, Mesa 5, Mesa 6, Mesa 7, Mesa 8, Mesa 9, Mesa 10, Mesa 11, Mesa 12": false,
 	}
 	for in, want := range cases {
 		if got := botTextDegenerate(in); got != want {
