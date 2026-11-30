@@ -404,7 +404,14 @@ func (s *Server) botPrivilegedControlAuthorize(ctx context.Context, restaurantID
 		return "", "", false
 	}
 	if msg.IsGroup && !s.botSpecialAdminFreshMember(ctx, restaurantID, origin, actor) {
-		return "", "", false
+		// A long turn calls tools dozens of times; one provider hiccup on the
+		// member fetch must not deny the rest (QA prod 2026-12-01: denied=actor
+		// after 40 calls). A positive check is reused for 3 minutes.
+		if !botPrivilegedAuthCached(restaurantID, origin, actor) {
+			return "", "", false
+		}
+	} else if msg.IsGroup {
+		botPrivilegedAuthRemember(restaurantID, origin, actor)
 	}
 	return actor, origin, true
 }

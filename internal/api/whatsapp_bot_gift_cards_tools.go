@@ -47,23 +47,42 @@ type giftCardsBotArgs struct {
 
 var botGiftCardsWriteActions = map[string]bool{
 	"save_product": true, "set_product_active": true, "redeem": true, "unredeem": true,
-	"void_card": true, "void_order": true, "resend": true,
+	"void_card": true, "void_order": true, "resend": true, "archive_product": true,
+}
+
+var botGiftCardsReadActions = map[string]bool{
+	"list_products": true, "get_product": true, "search_orders": true, "get_order": true,
+	"card_status": true, "stats": true, "redemptions": true, "holidays": true,
+}
+
+// botGiftCardsActionAliases maps the verbs models invent to the real action
+// (QA prod 2026-12-01: "borra la qa bot" → action=delete, 25 iterations).
+var botGiftCardsActionAliases = map[string]string{
+	"delete": "archive_product", "delete_product": "archive_product", "remove_product": "archive_product",
+	"archive": "archive_product", "borrar": "archive_product", "eliminar": "archive_product",
+	"update_product": "save_product", "create_product": "save_product", "edit_product": "save_product",
+	"activate": "set_product_active", "deactivate": "set_product_active",
 }
 
 func botToolDefsGiftCards() []botToolDef {
 	return []botToolDef{{
 		Name: "manage_gift_cards",
 		Description: "TARJETAS REGALO / gift card / vales / bonos regalo (las de /app/tarjetas-regalo: productos, compras, códigos VC-XXXX-XXXX con QR, canjes). " +
+			"NUNCA respondas de memoria sobre tarjetas regalo: condiciones, precios, cifras, pedidos y estados se leen SIEMPRE con una acción en este mismo turno (las cifras cambian). " +
 			"Lecturas (respuesta inmediata): list_products (all=true incluye inactivos), get_product (product_id: detalle, condiciones, menús, SEO), " +
 			"search_orders (q, email, phone, code, status), get_order (order_id: tarjetas y envíos), card_status (code), stats (vendidas e ingresos 30 días, pendientes de canje, canjeadas hoy y este mes), " +
 			"redemptions (date YYYY-MM-DD opcional), holidays (from, to). " +
 			"Escrituras (propuesta con código 'OK <código>' salvo escritura directa): save_product (product; sin product_id crea; con product_id edita y basta mandar SOLO los campos que cambian, p. ej. {\"conditionsMd\": \"…\"}: el resto, slug incluido, se conserva), " +
-			"set_product_active (product_id, active), redeem / unredeem / void_card (code, reason), void_order (order_id: anula las no canjeadas), resend (order_id, channel email|whatsapp).",
+			"set_product_active (product_id, active), archive_product (product_id: «borrar/eliminar» un producto = archivarlo: deja de venderse y sale del listado; las tarjetas ya emitidas siguen válidas), " +
+			"redeem / unredeem / void_card (code, reason), void_order (order_id: anula las no canjeadas), resend (order_id, channel email|whatsapp). " +
+			"FESTIVOS: allowHolidays=false → no vale en NINGÚN festivo salvo las fechas de holidayExceptions (holidayExceptions = festivos en los que SÍ vale). allowHolidays=true → vale en todos los festivos y holidayExceptions no se usa. " +
+			"Para «no vale en Navidad» con allowHolidays=false no hay que hacer nada (o quitar esas fechas de holidayExceptions); para «que valga el 31» añade esa fecha a holidayExceptions SIN poner allowHolidays=true. " +
+			"conditionsMd es texto informativo para el cliente: NO restringe días ni horarios (dilo si piden «solo findes»). No cambies campos que no te han pedido.",
 		InputSchema: botSchema(`{"type":"object","properties":{
-			"action":{"type":"string","enum":["list_products","get_product","search_orders","get_order","card_status","stats","redemptions","holidays","save_product","set_product_active","redeem","unredeem","void_card","void_order","resend"]},
+			"action":{"type":"string","enum":["list_products","get_product","search_orders","get_order","card_status","stats","redemptions","holidays","save_product","set_product_active","archive_product","redeem","unredeem","void_card","void_order","resend"]},
 			"all":{"type":"boolean","description":"list_products: incluir inactivos"},
 			"product_id":{"type":"integer"},
-			"product":{"type":"object","description":"save_product: name, description, priceCents (céntimos), peoplePerCard, validityMonths, maxPerOrder, stock, allowDateSelection, requireDateSelection, allowHolidays, holidayExceptions [YYYY-MM-DD], menuIds [id], conditionsMd, imageUrl, seo {...}, isActive, sortOrder"},
+			"product":{"type":"object","description":"save_product: name, description, priceCents (céntimos), peoplePerCard, validityMonths, maxPerOrder, stock, allowDateSelection, requireDateSelection, allowHolidays, holidayExceptions [YYYY-MM-DD] (festivos en los que SÍ vale), menuIds [id], conditionsMd, imageUrl, seo {title, description, h1, canonicalUrl, ogImageUrl, noindex, jsonldEnabled}, isActive, sortOrder"},
 			"active":{"type":"boolean"},
 			"q":{"type":"string"},"email":{"type":"string"},"phone":{"type":"string"},
 			"code":{"type":"string","description":"Código de la tarjeta VC-XXXX-XXXX"},
@@ -85,7 +104,18 @@ func (s *Server) botToolManageGiftCards(ctx context.Context, rid int, msg botWeb
 		return botJSON(map[string]any{"error": "argumentos ilegibles: " + err.Error() + ". Revisa los tipos (números sin comillas, booleanos true/false, menuIds [id]) y vuelve a llamar."}), nil
 	}
 	a.Action = strings.ToLower(strings.TrimSpace(a.Action))
+	if alias, ok := botGiftCardsActionAliases[a.Action]; ok {
+		if a.Action == "activate" || a.Action == "deactivate" {
+			v := a.Action == "activate"
+			a.Active = &v
+		}
+		a.Action = alias
+	}
 	a.Code = strings.ToUpper(strings.TrimSpace(a.Code))
+	if !botGiftCardsReadActions[a.Action] && !botGiftCardsWriteActions[a.Action] {
+		// Before the actor check: an invented action must not read as "no autorizado".
+		return botJSON(map[string]any{"error": "acción no válida «" + a.Action + "»: usa list_products, get_product, search_orders, get_order, card_status, stats, redemptions, holidays, save_product, set_product_active, archive_product, redeem, unredeem, void_card, void_order o resend", "terminal": true}), nil
+	}
 	actor, origin, ok := s.botPrivilegedControlAuthorize(ctx, rid, msg)
 	if !ok {
 		botCheckpoint("wa_bot_gift_cards_v1", "restaurant_id=%d denied=actor action=%s", rid, a.Action)
@@ -206,6 +236,15 @@ func (s *Server) botGiftCardsPreview(ctx context.Context, rid int, a giftCardsBo
 			return "", errors.New("producto no encontrado")
 		}
 		return fmt.Sprintf("%s el producto «%s»", map[bool]string{true: "activar", false: "desactivar"}[*a.Active], p.Name), nil
+	case "archive_product":
+		if a.ProductID <= 0 {
+			return "", errors.New("falta product_id (usa list_products con all=true)")
+		}
+		p, err := gc.GetProduct(ctx, rid, giftcards.ProductFilter{ID: a.ProductID})
+		if err != nil || p == nil {
+			return "", errors.New("producto no encontrado (usa list_products con all=true)")
+		}
+		return fmt.Sprintf("archivar el producto «%s» (deja de venderse y sale del listado; las tarjetas emitidas siguen válidas)", p.Name), nil
 	case "redeem", "unredeem", "void_card":
 		if a.Code == "" {
 			return "", errors.New("falta code")
@@ -264,7 +303,15 @@ func (s *Server) botGiftCardsApply(ctx context.Context, rid int, a giftCardsBotA
 		if err != nil {
 			return "", err
 		}
-		return fmt.Sprintf("Aplicado: producto #%d «%s» guardado.", p.ID, p.Name), nil
+		return fmt.Sprintf("Aplicado: producto #%d «%s» guardado. %s", p.ID, p.Name, botGiftCardsHolidaySummary(p)), nil
+	case "archive_product":
+		if a.ProductID <= 0 {
+			return "", errors.New("falta product_id")
+		}
+		if err := gc.ArchiveProduct(ctx, rid, a.ProductID); err != nil {
+			return "", errors.New("no se pudo archivar (¿ya estaba archivado?)")
+		}
+		return fmt.Sprintf("Aplicado: producto #%d archivado (ya no se vende ni aparece en el listado).", a.ProductID), nil
 	case "set_product_active":
 		if a.Active == nil {
 			return "", errors.New("falta active")
