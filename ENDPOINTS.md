@@ -3531,7 +3531,7 @@ Cookie-session auth. All write endpoints require `reservas` role.
 
 ## Tarjetas regalo (gift_cards_v1)
 
-Contrato: `docs/gift-cards/CONTRACT.md`. Dominio: `internal/giftcards` (servicio reutilizable); HTTP en `internal/api/gift_cards_*.go`; tools Forky en `assistant_gift_cards_tools.go`. Migraciones `209_gift_cards.sql`, `210_holiday_calendar_seed.sql`.
+Contrato: `docs/gift-cards/CONTRACT.md`. Dominio: `internal/giftcards` (servicio reutilizable); HTTP en `internal/api/gift_cards_*.go`; tools Forky en `assistant_gift_cards_tools.go`. Migraciones `210_gift_cards.sql`, `211_holiday_calendar_seed.sql`.
 Respuestas `{success:true,...}` / `{success:false,message}`. Importes en céntimos.
 
 ### Público (tenant por host; 404 si el restaurante no tiene Stripe Connect con cobros activos)
