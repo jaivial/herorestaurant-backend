@@ -2064,7 +2064,8 @@ func (s *Server) publicSPAHandler() http.Handler {
 	s.spaOnce.Do(func() {
 		fallback := SPAHandler(s.cfg.StaticDir)
 		withMarkdown := newPublicMarkdownHandler(s.cfg.StaticDir, fallback, s.loadEditorialRiceMenus)
-		s.spaHandler = trailingSlashRedirect(newEditorialRiceSSR(s.cfg.StaticDir, withMarkdown, s.loadEditorialRiceMenus))
+		// Coordination id: gift_cards_seo_routes_v1
+		s.spaHandler = trailingSlashRedirect(s.giftSEOHandler(s.cfg.StaticDir, newEditorialRiceSSR(s.cfg.StaticDir, withMarkdown, s.loadEditorialRiceMenus)))
 	})
 	return s.spaHandler
 }
