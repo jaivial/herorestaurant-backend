@@ -166,7 +166,8 @@ func (s *Service) AttachSession(ctx context.Context, orderID int64, sessionID st
 const orderCols = `o.id, o.restaurant_id, o.purchase_token, o.buyer_name, o.buyer_email, o.buyer_phone, o.recipient_name, o.sender_name,
 	o.dedication, o.send_to_recipient, o.recipient_email, COALESCE(DATE_FORMAT(o.booking_date,'%Y-%m-%d'),''), COALESCE(o.booking_time,''),
 	o.people_total, o.total_cents, o.currency, o.status, o.stripe_session_id, o.stripe_payment_intent_id, o.receipt_pdf_url,
-	o.cards_image_url, o.paid_at, o.created_at`
+	o.cards_image_url, o.paid_at, o.created_at,
+	(SELECT COUNT(*) FROM gift_cards gc WHERE gc.order_id = o.id), (SELECT COUNT(*) FROM gift_cards gc WHERE gc.order_id = o.id AND gc.redeemed = 1)`
 
 func scanOrder(sc scanner) (*Order, error) {
 	var o Order
@@ -174,7 +175,8 @@ func scanOrder(sc scanner) (*Order, error) {
 	var created time.Time
 	if err := sc.Scan(&o.ID, &o.RestaurantID, &o.PurchaseToken, &o.BuyerName, &o.BuyerEmail, &o.BuyerPhone, &o.RecipientName, &o.SenderName,
 		&o.Dedication, &o.SendToRecipient, &o.RecipientEmail, &o.BookingDate, &o.BookingTime, &o.PeopleTotal, &o.TotalCents, &o.Currency,
-		&o.Status, &o.StripeSessionID, &o.StripePaymentIntentID, &o.ReceiptPDFURL, &o.CardsImageURL, &paid, &created); err != nil {
+		&o.Status, &o.StripeSessionID, &o.StripePaymentIntentID, &o.ReceiptPDFURL, &o.CardsImageURL, &paid, &created,
+		&o.CardsCount, &o.RedeemedCount); err != nil {
 		return nil, err
 	}
 	o.Number, o.PaidAt, o.CreatedAt = OrderNumber(o.ID), fmtTimePtr(paid), created.Format(time.RFC3339)
@@ -279,6 +281,90 @@ func (s *Service) ListOrders(ctx context.Context, rid int, f OrderQuery) ([]*Ord
 			return nil, 0, err
 		}
 		out = append(out, o)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, 0, err
+	}
+	return out, total, s.attachDeliveries(ctx, out)
+}
+
+// attachDeliveries fills Order.Deliveries in one query.
+func (s *Service) attachDeliveries(ctx context.Context, orders []*Order) error {
+	if len(orders) == 0 {
+		return nil
+	}
+	byID := map[int64]*Order{}
+	ph, args := make([]string, 0, len(orders)), make([]any, 0, len(orders))
+	for _, o := range orders {
+		o.Deliveries = []Delivery{}
+		byID[o.ID] = o
+		ph, args = append(ph, "?"), append(args, o.ID)
+	}
+	rows, err := s.DB.QueryContext(ctx, "SELECT order_id, id, channel, status, attempts, last_error, sent_at FROM gift_card_deliveries WHERE order_id IN ("+strings.Join(ph, ",")+") ORDER BY id", args...)
+	if err != nil {
+		return err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var oid int64
+		var d Delivery
+		var sent sql.NullTime
+		if rows.Scan(&oid, &d.ID, &d.Channel, &d.Status, &d.Attempts, &d.LastError, &sent) == nil {
+			d.SentAt = fmtTimePtr(sent)
+			byID[oid].Deliveries = append(byID[oid].Deliveries, d)
+		}
+	}
+	return rows.Err()
+}
+
+type Redemption struct {
+	CardID         int64  `json:"cardId"`
+	Code           string `json:"code"`
+	ProductName    string `json:"productName"`
+	People         int    `json:"people"`
+	RedeemedAt     string `json:"redeemedAt"`
+	RedeemedByName string `json:"redeemedByName"`
+	Override       bool   `json:"override"`
+	Reason         string `json:"reason"`
+}
+
+// Redemptions lists redeemed cards (optionally one day), newest first, 50/page.
+func (s *Service) Redemptions(ctx context.Context, rid int, date string, page int) ([]Redemption, int, error) {
+	ctx, cancel := withTimeout(ctx)
+	defer cancel()
+	where, args := " WHERE c.restaurant_id = ? AND c.redeemed = 1", []any{rid}
+	if isISODate(date) {
+		where += " AND DATE(c.redeemed_at) = ?"
+		args = append(args, date)
+	}
+	var total int
+	if err := s.DB.QueryRowContext(ctx, "SELECT COUNT(*) FROM gift_cards c"+where, args...).Scan(&total); err != nil {
+		return nil, 0, err
+	}
+	if page < 1 {
+		page = 1
+	}
+	rows, err := s.DB.QueryContext(ctx, `SELECT c.id, c.code, COALESCE(p.name,''), COALESCE(p.people_per_card,1), c.redeemed_at,
+		COALESCE(TRIM(CONCAT(COALESCE(rm.first_name,''),' ',COALESCE(rm.last_name,''))),''),
+		COALESCE((SELECT e.type = 'redeemed_override' FROM gift_card_events e WHERE e.gift_card_id = c.id AND e.type LIKE 'redeemed%' ORDER BY e.id DESC LIMIT 1), 0),
+		COALESCE((SELECT JSON_UNQUOTE(JSON_EXTRACT(e.payload,'$.reason')) FROM gift_card_events e WHERE e.gift_card_id = c.id AND e.type LIKE 'redeemed%' ORDER BY e.id DESC LIMIT 1), '')
+		FROM gift_cards c LEFT JOIN gift_card_products p ON p.id = c.product_id LEFT JOIN restaurant_members rm ON rm.id = c.redeemed_by_member_id`+
+		where+" ORDER BY c.redeemed_at DESC LIMIT 50 OFFSET ?", append(args, (page-1)*50)...)
+	if err != nil {
+		return nil, 0, err
+	}
+	defer rows.Close()
+	out := []Redemption{}
+	for rows.Next() {
+		var r Redemption
+		var at sql.NullTime
+		if err := rows.Scan(&r.CardID, &r.Code, &r.ProductName, &r.People, &at, &r.RedeemedByName, &r.Override, &r.Reason); err != nil {
+			return nil, 0, err
+		}
+		if at.Valid {
+			r.RedeemedAt = at.Time.Format(time.RFC3339)
+		}
+		out = append(out, r)
 	}
 	return out, total, rows.Err()
 }

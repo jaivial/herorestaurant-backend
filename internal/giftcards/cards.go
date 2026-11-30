@@ -9,10 +9,12 @@ import (
 
 const cardCols = `c.id, c.order_id, c.product_id, c.code, c.qr_token, COALESCE(p.name,''), COALESCE(i.people_per_card, p.people_per_card, 1),
 	c.qr_image_url, c.redeemed, c.redeemed_at, c.voided, c.expires_at, o.status, COALESCE(DATE_FORMAT(o.booking_date,'%Y-%m-%d'),''),
-	COALESCE(o.booking_time,''), o.recipient_name, o.sender_name, o.dedication`
+	COALESCE(o.booking_time,''), o.recipient_name, o.sender_name, o.dedication,
+	COALESCE(TRIM(CONCAT(COALESCE(rm.first_name,''),' ',COALESCE(rm.last_name,''))),'')`
 
 const cardFrom = ` FROM gift_cards c JOIN gift_card_orders o ON o.id = c.order_id
 	LEFT JOIN gift_card_products p ON p.id = c.product_id
+	LEFT JOIN restaurant_members rm ON rm.id = c.redeemed_by_member_id
 	LEFT JOIN gift_card_order_items i ON i.id = (SELECT MIN(id) FROM gift_card_order_items WHERE order_id = c.order_id AND product_id = c.product_id)`
 
 // QRURL is what the QR encodes: https://{host}/gc/v/{qrToken}.
@@ -23,7 +25,7 @@ func scanCard(sc scanner, baseURL string) (*Card, error) {
 	var redeemedAt sql.NullTime
 	if err := sc.Scan(&c.ID, &c.OrderID, &c.ProductID, &c.Code, &c.QRToken, &c.ProductName, &c.PeoplePerCard, &c.QRImageURL,
 		&c.redeemed, &redeemedAt, &c.voided, &c.expires, &c.orderStatus, &c.BookingDate, &c.BookingTime, &c.RecipientName,
-		&c.SenderName, &c.Dedication); err != nil {
+		&c.SenderName, &c.Dedication, &c.RedeemedByName); err != nil {
 		return nil, err
 	}
 	c.RedeemedAt, c.ExpiresAt, c.QRURL, c.Menus = fmtTimePtr(redeemedAt), c.expires.Format(time.RFC3339), QRURL(baseURL, c.QRToken), []string{}

@@ -2,15 +2,17 @@ package giftcards
 
 import (
 	"context"
+	"database/sql"
 	"strings"
 )
 
 type Holiday struct {
-	ID     int64  `json:"id"`
-	Scope  string `json:"scope"`
-	Date   string `json:"date"`
-	Name   string `json:"name"`
-	Global bool   `json:"global"`
+	ID           int64  `json:"id"`
+	Scope        string `json:"scope"`
+	Date         string `json:"date"`
+	Name         string `json:"name"`
+	Global       bool   `json:"global"`
+	RestaurantID *int   `json:"restaurantId"`
 }
 
 var holidayScopes = map[string]bool{"ES": true, "CV": true, "LOCAL": true, "IMPORTANT": true}
@@ -19,7 +21,7 @@ var holidayScopes = map[string]bool{"ES": true, "CV": true, "LOCAL": true, "IMPO
 func (s *Service) ListHolidays(ctx context.Context, rid int, from, to string) ([]Holiday, error) {
 	ctx, cancel := withTimeout(ctx)
 	defer cancel()
-	q := `SELECT id, scope, DATE_FORMAT(date,'%Y-%m-%d'), name, restaurant_id IS NULL FROM holiday_calendar
+	q := `SELECT id, scope, DATE_FORMAT(date,'%Y-%m-%d'), name, restaurant_id IS NULL, restaurant_id FROM holiday_calendar
 		WHERE (restaurant_id IS NULL OR restaurant_id = ?)`
 	args := []any{rid}
 	if from != "" && to != "" {
@@ -34,8 +36,13 @@ func (s *Service) ListHolidays(ctx context.Context, rid int, from, to string) ([
 	out := []Holiday{}
 	for rows.Next() {
 		var h Holiday
-		if err := rows.Scan(&h.ID, &h.Scope, &h.Date, &h.Name, &h.Global); err != nil {
+		var rest sql.NullInt64
+		if err := rows.Scan(&h.ID, &h.Scope, &h.Date, &h.Name, &h.Global, &rest); err != nil {
 			return nil, err
+		}
+		if rest.Valid {
+			v := int(rest.Int64)
+			h.RestaurantID = &v
 		}
 		out = append(out, h)
 	}

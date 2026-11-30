@@ -96,6 +96,7 @@ type Card struct {
 	RecipientName    string   `json:"recipientName,omitempty"`
 	SenderName       string   `json:"senderName,omitempty"`
 	Dedication       string   `json:"dedication,omitempty"`
+	RedeemedByName   string   `json:"redeemedByName,omitempty"`
 	redeemed, voided bool
 	expires          time.Time
 	orderStatus      string
@@ -135,6 +136,9 @@ type Order struct {
 	PaidAt                *string     `json:"paidAt,omitempty"`
 	CreatedAt             string      `json:"createdAt"`
 	Items                 []OrderItem `json:"items,omitempty"`
+	CardsCount            int         `json:"cardsCount"`
+	RedeemedCount         int         `json:"redeemedCount"`
+	Deliveries            []Delivery  `json:"deliveries,omitempty"`
 }
 
 type Delivery struct {
