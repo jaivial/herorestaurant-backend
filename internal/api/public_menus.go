@@ -1804,6 +1804,15 @@ func (s *Server) handlePublicMenusSidebar(w http.ResponseWriter, r *http.Request
 		restaurantID,
 	)
 	if err != nil {
+		// Not yet migrated schema (menu_type as legacy text, no web_placement /
+		// menu_public_active / completo): read the base columns and let
+		// MenuTypeFromAny + IsPublicMenuTypeCode filter in Go.
+		log.Printf("menus_sidebar legacy_fallback restaurant=%d err=%v", restaurantID, err)
+		rows, err = s.db.QueryContext(r.Context(), `
+			SELECT id, menu_title, CAST(menu_type AS CHAR), COALESCE(legacy_source_table, ''), 'inside_menus', 1, 0
+			FROM menus WHERE restaurant_id = ? AND active = 1 AND is_draft = 0 ORDER BY id`, restaurantID)
+	}
+	if err != nil {
 		httpx.WriteJSON(w, http.StatusInternalServerError, map[string]any{
 			"success": false,
 			"message": "Error querying menus",
@@ -1817,7 +1826,7 @@ func (s *Server) handlePublicMenusSidebar(w http.ResponseWriter, r *http.Request
 		var (
 			menuID            int64
 			menuTitle         string
-			menuTypeRaw       sql.NullInt64
+			menuTypeRaw       sql.NullString
 			legacySourceTable string
 			webPlacementRaw   string
 			menuPublicActive  int
@@ -1862,11 +1871,10 @@ func (s *Server) handlePublicMenusSidebar(w http.ResponseWriter, r *http.Request
 
 	visibleSections, err := s.loadPublicVisibleSections(r, restaurantID)
 	if err != nil {
-		httpx.WriteJSON(w, http.StatusInternalServerError, map[string]any{
-			"success": false,
-			"message": "Error querying visible sections",
-		})
-		return
+		// Sections are an optional extra of the nav: an unmigrated schema
+		// (no group_menu_sections_v2) must not take the whole sidebar down.
+		log.Printf("menus_sidebar visible_sections_unavailable restaurant=%d err=%v", restaurantID, err)
+		visibleSections = []publicSidebarSection{}
 	}
 
 	logCheckpoint(r, "public_sidebar_sections_resolved",

@@ -390,6 +390,15 @@ func (s *StripeClient) CreateConnectCheckout(ctx context.Context, in ConnectChec
 }
 
 // ConnectCheckoutDetail is what completion verifies (expanded payment intent).
+// CreateConnectRefund fully refunds a payment that lives on a connected
+// account (direct charge). Coordination id: gift_cards_v1.refund
+func (s *StripeClient) CreateConnectRefund(ctx context.Context, account, paymentIntent, idempotencyKey string) error {
+	form := url.Values{}
+	form.Set("payment_intent", paymentIntent)
+	return s.doAs(ctx, http.MethodPost, "/refunds", form, nil, idempotencyKey, account)
+}
+
+// ConnectCheckoutDetail is what completion verifies (expanded payment intent).
 type ConnectCheckoutDetail struct {
 	ID            string            `json:"id"`
 	PaymentStatus string            `json:"payment_status"`

@@ -598,7 +598,12 @@ func (s *Server) handleStripeConnectWebhook(w http.ResponseWriter, r *http.Reque
 	defer claim.close()
 	var procErr error
 	switch ev.Type {
+	case "payment_intent.payment_failed", "charge.refunded":
+		s.giftHandleStripeEvent(r.Context(), ev) // gift_cards_v1
 	case "checkout.session.completed":
+		if s.giftHandleStripeEvent(r.Context(), ev) { // gift_cards_v1
+			break
+		}
 		var obj struct {
 			Metadata map[string]string `json:"metadata"`
 		}
@@ -632,6 +637,7 @@ func (s *Server) handleStripeConnectWebhook(w http.ResponseWriter, r *http.Reque
 					procErr = err // idempotent refresh: retry
 				} else {
 					log.Printf("[stripe_connect_multitenant_v1] restaurant=%d account status=%s", restaurantID, row.Status)
+					s.giftMirrorStripeAccount(r.Context(), row) // gift_cards_v1
 					s.broadcastStripeConnectStatus(r.Context(), restaurantID, row, acct)
 				}
 			}

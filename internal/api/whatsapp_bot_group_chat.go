@@ -363,7 +363,7 @@ func (s *Server) botGroupFetchOwnJIDs(ctx context.Context, restaurantID int) []s
 		}
 	}
 	fp := botOwnJIDsFingerprint(evo.baseURL, evo.instanceName, own)
-	raw := botProviderFetchAllGroups(ctx, evo.baseURL, evo.apiKey, evo.instanceName)
+	raw, _ := botProviderFetchAllGroupsRetry(ctx, evo.baseURL, evo.apiKey, evo.instanceName, "own_jids")
 	if len(raw) == 0 {
 		// Provider down: the phone plus the last verified set, cached only
 		// briefly so the next webhook retries the provider.

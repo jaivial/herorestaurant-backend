@@ -885,7 +885,7 @@ func (s *Server) botProposalPersist(ctx context.Context, rid int, msg botWebhook
 	// trail of what ran, the OK flow is skipped entirely and any older pending
 	// proposal of the same kind is superseded first (a new direct apply makes
 	// its code meaningless).
-	if s.loadBotTenantConfig(ctx, rid).PrivilegedDirectWrites {
+	if s.loadBotTenantConfig(ctx, rid).PrivilegedDirectWrites && !botForceProposal(ctx) {
 		_, _ = s.db.ExecContext(ctx, portableSQL(`UPDATE wa_bot_op_proposals SET state='superseded', active=NULL WHERE restaurant_id=? AND booking_id=? AND active=1 AND id<>?`), rid, in.BookingID, pid)
 		if r, err := s.db.ExecContext(ctx, portableSQL(`UPDATE wa_bot_op_proposals SET state='sent' WHERE id=? AND state='pending' AND active=1`), pid); err == nil {
 			if n, _ := r.RowsAffected(); n == 1 {
@@ -1152,6 +1152,10 @@ func (s *Server) botSpecialAdminExecute(ctx context.Context, rid int, msg botWeb
 		// BEFORE the external sends (invoice pattern): a WhatsApp failure is
 		// the apply result, never a rollback of the claim.
 		return s.botBookingResendExecute(ctx, tx, rid, msg, p)
+	}
+	if p.Op == botGiftCardsOp {
+		// Coordination id: wa_bot_gift_cards_v1 - claim commits before the write.
+		return s.botGiftCardsExecute(ctx, tx, rid, p)
 	}
 	if p.Op == "invoice" {
 		// Coordination id: wa_bot_invoice_v1 - the claim commits BEFORE the
