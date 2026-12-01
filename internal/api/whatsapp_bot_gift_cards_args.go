@@ -81,7 +81,7 @@ func decodeGiftCardsBotArgsRaw(input json.RawMessage, a *giftCardsBotArgs) (json
 				ids[i] = giftCardsBotCoerceInt(ids[i])
 			}
 		}
-		for _, k := range []string{"menuIds", "holidayExceptions"} {
+		for _, k := range []string{"menuIds", "holidayExceptions", "menus"} {
 			// MiniMax sometimes serialises arrays as {"item": "1"} or {"item": ["1","2"]}.
 			if m, ok := p[k].(map[string]any); ok && len(m) == 1 {
 				for _, v := range m {
@@ -97,6 +97,16 @@ func decodeGiftCardsBotArgsRaw(input json.RawMessage, a *giftCardsBotArgs) (json
 			for i := range ids {
 				ids[i] = giftCardsBotCoerceInt(ids[i])
 			}
+		}
+		if menus, ok := p["menus"].([]any); ok { // after unwrapping {"item": …}
+			kept := []any{}
+			for _, m := range menus {
+				if obj, isObj := m.(map[string]any); isObj {
+					obj["id"] = giftCardsBotCoerceInt(obj["id"])
+					kept = append(kept, obj)
+				}
+			}
+			p["menus"] = kept
 		}
 		if list, ok := p["holidayExceptions"].([]any); ok {
 			for i := range list {

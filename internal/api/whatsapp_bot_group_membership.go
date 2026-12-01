@@ -191,8 +191,15 @@ func (s *Server) botGroupMembersFromProvider(ctx context.Context, restaurantID i
 	// The provider needs the apikey header: without it the answer is a 401
 	// and the membership cannot be proven (which, correctly, means the turn
 	// is not privileged). botProviderFetchAllGroups sends it.
-	raw := botProviderFetchAllGroups(ctx, egw.baseURL, egw.apiKey, egw.instanceName)
+	raw, err := botProviderFetchAllGroupsWithError(ctx, egw.baseURL, egw.apiKey, egw.instanceName)
 	if len(raw) == 0 {
+		// One retry: fetchAllGroups with participants is slow and fails now
+		// and then (QA prod 2026-12-01: requests dropped as not_group_member).
+		botCheckpoint("wa_bot_group_membership_v1", "restaurant_id=%d fetch_failed retry=1 err=%v", restaurantID, err)
+		raw, err = botProviderFetchAllGroupsWithError(ctx, egw.baseURL, egw.apiKey, egw.instanceName)
+	}
+	if len(raw) == 0 {
+		botCheckpoint("wa_bot_group_membership_v1", "restaurant_id=%d fetch_failed final err=%v", restaurantID, err)
 		return newBotGroupMembers()
 	}
 	return botGroupMemberPhonesFromPayload(raw, groupJID)
@@ -250,6 +257,16 @@ func (s *Server) botGroupMembers(ctx context.Context, restaurantID int, groupJID
 	botGroupMembersCache.Unlock()
 
 	members := s.botGroupMembersFromProvider(ctx, restaurantID, instanceName, groupJID)
+	if members.empty() {
+		// stale-if-error: a provider failure must not drop a member's request
+		// when the list was proven recently.
+		if good, ok := botGroupMembersLastGood(key); ok {
+			botCheckpoint("wa_bot_group_membership_v1", "restaurant_id=%d decision=stale_if_error", restaurantID)
+			return good
+		}
+	} else {
+		botGroupMembersRememberGood(key, members)
+	}
 	botGroupMembersCache.Lock()
 	botGroupMembersCache.byInstanceGroup[key] = botGroupMembersEntry{members: members, at: time.Now()}
 	botGroupMembersCache.Unlock()
