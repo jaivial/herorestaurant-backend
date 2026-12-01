@@ -120,22 +120,30 @@ func (s *Server) botToolRenderDocument(ctx context.Context, rid int, msg botWebh
 	}
 	caption := strings.TrimSpace(in.Caption)
 	sent := []string{}
+	var sendErrs []string
 	if out.ImageURL != "" {
 		if err := gw.SendMedia(ctx, msg.Sender, waMedia{Kind: "image", URL: out.ImageURL, Caption: caption}); err != nil {
-			return botJSON(map[string]any{"error": "whatsapp no aceptó la imagen: " + err.Error(), "image_url": out.ImageURL, "pdf_url": out.PDFURL}), nil
+			// A failed image must not swallow the PDF of a "both" request.
+			sendErrs = append(sendErrs, "imagen: "+err.Error())
+		} else {
+			sent = append(sent, "image")
+			caption = "" // the caption travels once
 		}
-		sent = append(sent, "image")
-		caption = "" // the caption travels once
 	}
 	if out.PDFURL != "" {
 		if err := gw.SendMedia(ctx, msg.Sender, waMedia{Kind: "document", URL: out.PDFURL, Filename: renderDocFilename(out.Title) + ".pdf", Caption: caption}); err != nil {
-			return botJSON(map[string]any{"error": "whatsapp no aceptó el PDF: " + err.Error(), "image_url": out.ImageURL, "pdf_url": out.PDFURL, "sent": sent}), nil
+			sendErrs = append(sendErrs, "PDF: "+err.Error())
+		} else {
+			sent = append(sent, "pdf")
 		}
-		sent = append(sent, "pdf")
 	}
 	s.botRecordConversationMessage(ctx, rid, msg.Sender, "assistant", "["+out.Title+" ("+strings.Join(sent, "+")+")]", "render_document", "agent")
 	botCheckpointCtx(ctx, "render_document_v1", "restaurant_id=%d sent=%s", rid, strings.Join(sent, ","))
-	return botJSON(map[string]any{"sent": sent, "title": out.Title, "pdf_url": out.PDFURL, "image_url": out.ImageURL}), nil
+	result := map[string]any{"sent": sent, "title": out.Title, "pdf_url": out.PDFURL, "image_url": out.ImageURL}
+	if len(sendErrs) > 0 {
+		result["error"] = "whatsapp no aceptó: " + strings.Join(sendErrs, "; ")
+	}
+	return botJSON(result), nil
 }
 
 // renderDocument validates, renders and uploads. Shared by Forky and the bot.
@@ -322,8 +330,14 @@ func renderDocForcePage(html, decl string) string {
 	return html + style
 }
 
-// renderDocURLRe finds external URLs in attributes and CSS url(...).
-var renderDocURLRe = regexp.MustCompile(`(?i)(?:src|href|poster)\s*=\s*["']([^"']+)["']|url\(\s*["']?([^"')\s]+)["']?\s*\)|@import\s+["']([^"']+)["']`)
+// renderDocURLRe finds external resources that WeasyPrint must load: element
+// sources and CSS url()/@import. Coordination id: render_document_links_v1 -
+// an <a href> is a link, not a resource; inlining it turned the target page
+// into a data: URI and broke every hyperlink of the generated document.
+var renderDocURLRe = regexp.MustCompile(`(?i)(?:src|poster)\s*=\s*["']([^"']+)["']|url\(\s*["']?([^"')\s]+)["']?\s*\)|@import\s+["']([^"']+)["']`)
+
+// renderDocLinkHrefRe matches only the href of a <link> (stylesheets, icons).
+var renderDocLinkHrefRe = regexp.MustCompile(`(?is)<link\b[^>]*\bhref\s*=\s*["']([^"']+)["']`)
 
 const renderDocMaxInlined = 24 << 20
 
@@ -334,14 +348,18 @@ const renderDocMaxInlined = 24 << 20
 func renderDocInlineResources(ctx context.Context, html string) (string, error) {
 	urls := map[string]bool{}
 	collect := func(text string) {
-		for _, m := range renderDocURLRe.FindAllStringSubmatch(text, -1) {
-			for _, u := range m[1:] {
-				u = strings.TrimSpace(u)
-				if strings.HasPrefix(strings.ToLower(u), "https://") {
-					urls[u] = true
+		add := func(matches [][]string) {
+			for _, m := range matches {
+				for _, u := range m[1:] {
+					u = strings.TrimSpace(u)
+					if strings.HasPrefix(strings.ToLower(u), "https://") {
+						urls[u] = true
+					}
 				}
 			}
 		}
+		add(renderDocURLRe.FindAllStringSubmatch(text, -1))
+		add(renderDocLinkHrefRe.FindAllStringSubmatch(text, -1))
 	}
 	collect(html)
 	replacements := map[string]string{}
