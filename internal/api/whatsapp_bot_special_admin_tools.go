@@ -885,7 +885,7 @@ func (s *Server) botProposalPersist(ctx context.Context, rid int, msg botWebhook
 	// trail of what ran, the OK flow is skipped entirely and any older pending
 	// proposal of the same kind is superseded first (a new direct apply makes
 	// its code meaningless).
-	if s.loadBotTenantConfig(ctx, rid).PrivilegedDirectWrites {
+	if s.loadBotTenantConfig(ctx, rid).PrivilegedDirectWrites && !botForceProposal(ctx) {
 		_, _ = s.db.ExecContext(ctx, portableSQL(`UPDATE wa_bot_op_proposals SET state='superseded', active=NULL WHERE restaurant_id=? AND booking_id=? AND active=1 AND id<>?`), rid, in.BookingID, pid)
 		if r, err := s.db.ExecContext(ctx, portableSQL(`UPDATE wa_bot_op_proposals SET state='sent' WHERE id=? AND state='pending' AND active=1`), pid); err == nil {
 			if n, _ := r.RowsAffected(); n == 1 {
