@@ -442,6 +442,9 @@ func (s *Server) processInboundBotMessage(w http.ResponseWriter, r *http.Request
 		fallback := "Ahora mismo solo puedo gestionar mensajes de texto. ¿Me lo puedes escribir por aquí?"
 		if msg.IsAudio {
 			fallback = "¡Hola! Soy el robot de reservas. No tengo capacidad para escuchar audios ni atender llamadas. Escríbeme por texto, por favor."
+		} else if msg.MediaKind == "" {
+			// wa_bot_empty_mention_v1: a bare "@bot" in a group is text, not media.
+			fallback = "¿En qué te puedo ayudar?"
 		}
 		if gw, ok := s.botGatewayFor(r.Context(), restaurantID); ok {
 			_ = s.sendWhatsAppTextTracked(r.Context(), restaurantID, gw, msg.Sender, fallback, "unsupported_content")

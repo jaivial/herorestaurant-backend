@@ -211,6 +211,7 @@ func (s *Server) botRunAgentLoopWith(ctx context.Context, call botModelCaller, s
 		maxIter = 0
 	}
 	guard := newBotLoopGuard()
+	call = botCallWithDegenerateGuard(call)
 
 	result := botLoopResult{}
 	msgs := append([]botMessage{}, messages...)
@@ -357,7 +358,7 @@ func (s *Server) botRunAgentLoopWith(ctx context.Context, call botModelCaller, s
 		// response was a successful customer delivery (send_message,
 		// send_contact...), the reply is out: skip the extra model call that
 		// only produces end_turn (2-5 s per turn) and cannot double-send.
-		if botAllDelivered(resp.Content, toolResults) {
+		if botAllDelivered(resp.Content, toolResults) && !botDeliveryAnnouncesMore(resp.Content) {
 			result.Messages = msgs
 			return result, nil
 		}

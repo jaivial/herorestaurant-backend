@@ -143,6 +143,7 @@ func NewServer(db *sql.DB, cfg config.Config) *Server {
 		go s.runPreShiftReminderLoop(context.Background())
 		go s.runStockDigestLoop(context.Background())
 		go s.runBookingReminderLoop(context.Background())
+		go s.runGiftCardDeliveryLoop(context.Background()) // gift_cards_v1
 		go s.runWhatsAppOutboxLoop(context.Background())
 		go s.runWhatsAppWatchdogLoop(context.Background()) // wa_connection_watchdog_v1
 		go s.runBotPipelineDemoLoop(context.Background())  // wa_bot_dspy_compiled_v4
@@ -1161,6 +1162,8 @@ func (s *Server) Routes() http.Handler {
 		r.With(s.requireBOSession, s.requireBOSuperadmin).Get("/platform/stripe-connect", s.handlePlatformStripeConnectList)
 		r.With(s.requireBOSession, s.requireBOSuperadmin).Put("/platform/stripe-connect/settings", s.handlePlatformStripeConnectSettings)
 		r.With(s.requireBOSession, s.requireBOSuperadmin).Put("/platform/stripe-connect/restaurants/{id}/fee", s.handlePlatformStripeConnectRestaurantFee)
+		// Coordination id: gift_cards_v1.admin
+		s.mountGiftCardsAdmin(r)
 	})
 
 	r.Get("/public/website-builder/render/{kind}", s.handleWebsiteBuilderRenderFragment)
@@ -1169,6 +1172,8 @@ func (s *Server) Routes() http.Handler {
 	r.Post("/stripe/webhook", s.handleStripeWebhook)
 	// Coordination id: stripe_connect_multitenant_v1 - one webhook for every tenant.
 	r.Post("/stripe/connect-webhook", s.handleStripeConnectWebhook)
+	// Coordination id: gift_cards_v1.internal
+	s.mountGiftCardsInternal(r)
 
 	// Public booking JSON API — uses own tenant resolution via DEFAULT_RESTAURANT_ID fallback.
 	r.Get("/public/booking", s.handlePublicBookingGet)
@@ -1203,6 +1208,8 @@ func (s *Server) Routes() http.Handler {
 
 		// Public endpoints (used by the Preact client).
 		r.Get("/menu-visibility", s.handleMenuVisibility)
+		// Coordination id: gift_cards_v1.public
+		s.mountGiftCardsPublic(r)
 
 		// Campaign unsubscribe (public, no auth). Tenant from the Host header.
 		// Preact page: /baja-publicidad?b=<bookingID>&c=<channel>. coord: camp-unsub.
@@ -2057,7 +2064,8 @@ func (s *Server) publicSPAHandler() http.Handler {
 	s.spaOnce.Do(func() {
 		fallback := SPAHandler(s.cfg.StaticDir)
 		withMarkdown := newPublicMarkdownHandler(s.cfg.StaticDir, fallback, s.loadEditorialRiceMenus)
-		s.spaHandler = trailingSlashRedirect(newEditorialRiceSSR(s.cfg.StaticDir, withMarkdown, s.loadEditorialRiceMenus))
+		// Coordination id: gift_cards_seo_routes_v1
+		s.spaHandler = trailingSlashRedirect(s.giftSEOHandler(s.cfg.StaticDir, newEditorialRiceSSR(s.cfg.StaticDir, withMarkdown, s.loadEditorialRiceMenus)))
 	})
 	return s.spaHandler
 }

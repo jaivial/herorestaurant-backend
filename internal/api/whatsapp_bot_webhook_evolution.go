@@ -146,7 +146,7 @@ func (s *Server) handleBotWebhookEvolution(w http.ResponseWriter, r *http.Reques
 		// Only the privileged path is gated this way. The management group keeps
 		// its current behaviour (the forwarded request is the point there).
 		if isPrivileged && botPrivilegedConversationIsGroup(tenant, in.ChatJID) &&
-			!s.botGroupSenderIsMember(r.Context(), restaurantID, in.ChatJID, in.ParticipantJID) {
+			!s.botGroupSenderIsMemberOrRecent(r.Context(), restaurantID, in.ChatJID, in.ParticipantJID) {
 			botCheckpoint("wa_bot_group_membership_v1", "restaurant_id=%d group=%s participant=%s decision=skipped_not_group_member", restaurantID, in.ChatJID, in.ParticipantJID)
 			botGroupMessageAudit(restaurantID, in.ChatJID, in.ParticipantJID, "skipped_not_group_member")
 			httpx.WriteJSON(w, http.StatusOK, map[string]any{"processed": false, "group": true, "reason": "not_group_member"})

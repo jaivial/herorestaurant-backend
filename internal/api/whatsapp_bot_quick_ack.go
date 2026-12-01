@@ -65,6 +65,11 @@ func (s *Server) botQuickAckText(ctx context.Context, restaurantID int, msg botW
 	if len([]rune(text)) > 500 {
 		return botQuickAckHeuristic(text)
 	}
+	// Gift cards: a fixed neutral ack. The LLM ack misread lazy messages
+	// ("cuánto habéis gastado", "el cambio de precio del bot", QA prod 2026-12-01).
+	if botQuickAckIsGiftCards(text) {
+		return botQuickAckGiftCards
+	}
 	system := "Eres el asistente de reservas de un restaurante por WhatsApp. Acaba de llegarte este mensaje y vas a empezar a atenderlo en unos segundos. " +
 		"Escribe UNA sola frase de acuse muy breve (máximo 12 palabras) en el idioma del mensaje, tipo 'Vale, voy a mirar lo de tu reserva'. " +
 		"Confirma que lo estás atendiendo: NO respondas la pregunta, NO des datos ni cifras, NO uses herramientas, sin listas ni markdown."
