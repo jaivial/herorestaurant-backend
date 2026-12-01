@@ -191,13 +191,7 @@ func (s *Server) botGroupMembersFromProvider(ctx context.Context, restaurantID i
 	// The provider needs the apikey header: without it the answer is a 401
 	// and the membership cannot be proven (which, correctly, means the turn
 	// is not privileged). botProviderFetchAllGroups sends it.
-	raw, err := botProviderFetchAllGroupsWithError(ctx, egw.baseURL, egw.apiKey, egw.instanceName)
-	if len(raw) == 0 {
-		// One retry: fetchAllGroups with participants is slow and fails now
-		// and then (QA prod 2026-12-01: requests dropped as not_group_member).
-		botCheckpoint("wa_bot_group_membership_v1", "restaurant_id=%d fetch_failed retry=1 err=%v", restaurantID, err)
-		raw, err = botProviderFetchAllGroupsWithError(ctx, egw.baseURL, egw.apiKey, egw.instanceName)
-	}
+	raw, err := botProviderFetchAllGroupsRetry(ctx, egw.baseURL, egw.apiKey, egw.instanceName, "membership")
 	if len(raw) == 0 {
 		botCheckpoint("wa_bot_group_membership_v1", "restaurant_id=%d fetch_failed final err=%v", restaurantID, err)
 		return newBotGroupMembers()

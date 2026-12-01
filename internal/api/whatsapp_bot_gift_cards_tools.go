@@ -77,7 +77,7 @@ func botToolDefsGiftCards() []botToolDef {
 			"redeem / unredeem / void_card (code, reason), void_order (order_id: anula las no canjeadas), resend (order_id, channel email|whatsapp). " +
 			"FESTIVOS: allowHolidays=false → no vale en NINGÚN festivo salvo las fechas de holidayExceptions (holidayExceptions = festivos en los que SÍ vale). allowHolidays=true → vale en todos los festivos y holidayExceptions no se usa. " +
 			"Para «no vale en Navidad» con allowHolidays=false no hay que hacer nada (o quitar esas fechas de holidayExceptions); para «que valga el 31» añade esa fecha a holidayExceptions SIN poner allowHolidays=true. " +
-			"conditionsMd es texto informativo para el cliente: NO restringe días ni horarios (dilo si piden «solo findes»). No cambies campos que no te han pedido.",
+			"conditionsMd es texto informativo para el cliente: NO restringe días ni horarios (dilo si piden «solo findes»). No cambies campos que no te han pedido: solo toca conditionsMd si el usuario pide cambiar las condiciones; ese cambio se envía como propuesta con el diff y código OK (no se aplica al momento).",
 		InputSchema: botSchema(`{"type":"object","properties":{
 			"action":{"type":"string","enum":["list_products","get_product","search_orders","get_order","card_status","stats","redemptions","holidays","save_product","set_product_active","archive_product","redeem","unredeem","void_card","void_order","resend"]},
 			"all":{"type":"boolean","description":"list_products: incluir inactivos"},
@@ -126,6 +126,7 @@ func (s *Server) botToolManageGiftCards(ctx context.Context, rid int, msg botWeb
 		botCheckpoint("wa_bot_gift_cards_v1", "restaurant_id=%d write_blocked_no_intent action=%s", rid, a.Action)
 		return botJSON(map[string]any{"error": "el mensaje del usuario es una consulta, no pide ningún cambio: NO modifiques nada. Responde con la lectura y, si crees que quería un cambio, pregúntale antes.", "terminal": true}), nil
 	}
+	conditionsNote, conditionsDiff := "", ""
 	if a.Action == "save_product" && a.ProductID > 0 && a.Product != nil {
 		cur, err := s.giftCards().GetProduct(ctx, rid, giftcards.ProductFilter{ID: a.ProductID})
 		if err != nil || cur == nil {
@@ -137,6 +138,20 @@ func (s *Server) botToolManageGiftCards(ctx context.Context, rid int, msg botWeb
 		}
 		a.Product = merged
 		botCheckpoint("wa_bot_gift_cards_v1", "restaurant_id=%d merged_edit product_id=%d slug=%s", rid, a.ProductID, merged.Slug)
+		// wa_bot_gift_cards_conditions_guard_v1: the conditions text only
+		// changes when the user's message asks for it, and then never as a
+		// direct write: the diff goes out as a proposal with an OK code.
+		if merged.ConditionsMD != cur.ConditionsMD {
+			if !botTextAsksConditions(msg.Text) {
+				merged.ConditionsMD = cur.ConditionsMD
+				conditionsNote = "conditionsMd NO se ha cambiado: el usuario no pidió tocar las condiciones. No lo menciones como cambio."
+				botCheckpoint("wa_bot_gift_cards_v1", "restaurant_id=%d conditions_dropped product_id=%d", rid, a.ProductID)
+			} else {
+				conditionsDiff = botConditionsDiff(cur.ConditionsMD, merged.ConditionsMD)
+				ctx = botWithForceProposal(ctx)
+				botCheckpoint("wa_bot_gift_cards_v1", "restaurant_id=%d conditions_proposal product_id=%d", rid, a.ProductID)
+			}
+		}
 	}
 	if !botGiftCardsWriteActions[a.Action] {
 		v, err := s.botGiftCardsRead(ctx, rid, a)
@@ -154,7 +169,18 @@ func (s *Server) botToolManageGiftCards(ctx context.Context, rid int, msg botWeb
 		return botJSON(map[string]any{"error": "no se pudo generar el código de confirmación"}), nil
 	}
 	dedup := fmt.Sprintf("%s:%s:%d:%d:%s", botGiftCardsOp, a.Action, a.ProductID, a.OrderID, a.Code)
-	return s.botProposalPersist(ctx, rid, msg, botGiftCardsOp, 0, a, dedup, actor, origin, "", "", "Propuesta: "+preview+". Nada está aplicado todavía.", code)
+	if conditionsDiff != "" {
+		preview += ".\nCambios en las condiciones:\n" + conditionsDiff
+	}
+	out, perr := s.botProposalPersist(ctx, rid, msg, botGiftCardsOp, 0, a, dedup, actor, origin, "", "", "Propuesta: "+preview+"\nNada está aplicado todavía.", code)
+	if conditionsNote != "" && perr == nil {
+		var m map[string]any
+		if json.Unmarshal([]byte(out), &m) == nil {
+			m["aviso"] = conditionsNote
+			out = botJSON(m)
+		}
+	}
+	return out, perr
 }
 
 func (s *Server) botGiftCardsRead(ctx context.Context, rid int, a giftCardsBotArgs) (any, error) {
