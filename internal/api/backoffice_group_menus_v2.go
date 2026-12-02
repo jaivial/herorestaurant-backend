@@ -1035,7 +1035,14 @@ func (s *Server) handleBOGroupMenusV2Get(w http.ResponseWriter, r *http.Request)
 			"seo_intro_english":       menuSEO.SEOIntroEnglish,
 			"seo_faq":                 menuSEO.SEOFAQ,
 			"seo_faq_english":         menuSEO.SEOFAQEnglish,
-			"editor_preview_open":     editorPreviewOpen,
+			// Coordination id: menu_local_intent_content_v1
+			"local_intent_title":              menuSEO.LocalIntentTitle,
+			"local_intent_title_english":      menuSEO.LocalIntentTitleEnglish,
+			"local_intent_text":               menuSEO.LocalIntentText,
+			"local_intent_text_english":       menuSEO.LocalIntentTextEnglish,
+			"local_intent_conditions":         menuSEO.LocalIntentConditions,
+			"local_intent_conditions_english": menuSEO.LocalIntentConditionsEnglish,
+			"editor_preview_open":             editorPreviewOpen,
 			// Coordination id: menu_reorder_settings_v1
 			"reorder_settings": s.loadMenuReorderSettings(r.Context(), a.ActiveRestaurantID, menuID),
 			"menu_title":       title,
