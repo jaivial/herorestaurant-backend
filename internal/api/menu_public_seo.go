@@ -14,14 +14,14 @@ import (
 
 var menuSEOSlugPattern = regexp.MustCompile(`^[a-z0-9]+(?:-[a-z0-9]+)*$`)
 
-const menuSEOSelect = `COALESCE(seo_slug, ''), COALESCE(seo_title, ''), COALESCE(seo_title_english, ''), COALESCE(seo_description, ''), COALESCE(seo_description_english, ''), COALESCE(seo_h1, ''), COALESCE(seo_h1_english, ''), COALESCE(seo_intro, ''), COALESCE(seo_intro_english, ''), COALESCE(seo_faq, ''), COALESCE(seo_faq_english, '')`
+const menuSEOSelect = `COALESCE(seo_slug, ''), COALESCE(seo_title, ''), COALESCE(seo_title_english, ''), COALESCE(seo_description, ''), COALESCE(seo_description_english, ''), COALESCE(seo_h1, ''), COALESCE(seo_h1_english, ''), COALESCE(seo_intro, ''), COALESCE(seo_intro_english, ''), COALESCE(seo_faq, ''), COALESCE(seo_faq_english, ''), COALESCE(local_intent_title, ''), COALESCE(local_intent_title_english, ''), COALESCE(local_intent_text, ''), COALESCE(local_intent_text_english, ''), COALESCE(local_intent_conditions, ''), COALESCE(local_intent_conditions_english, '')`
 
 func scanMenuSEO(scanner interface{ Scan(...any) error }, seo *publicMenuSEO) error {
 	return scanner.Scan(menuSEOScanTargets(seo)...)
 }
 
 func menuSEOScanTargets(seo *publicMenuSEO, prefix ...any) []any {
-	return append(prefix, &seo.SEOSlug, &seo.SEOTitle, &seo.SEOTitleEnglish, &seo.SEODescription, &seo.SEODescriptionEnglish, &seo.SEOH1, &seo.SEOH1English, &seo.SEOIntro, &seo.SEOIntroEnglish, &seo.SEOFAQ, &seo.SEOFAQEnglish)
+	return append(prefix, &seo.SEOSlug, &seo.SEOTitle, &seo.SEOTitleEnglish, &seo.SEODescription, &seo.SEODescriptionEnglish, &seo.SEOH1, &seo.SEOH1English, &seo.SEOIntro, &seo.SEOIntroEnglish, &seo.SEOFAQ, &seo.SEOFAQEnglish, &seo.LocalIntentTitle, &seo.LocalIntentTitleEnglish, &seo.LocalIntentText, &seo.LocalIntentTextEnglish, &seo.LocalIntentConditions, &seo.LocalIntentConditionsEnglish)
 }
 
 func (s *Server) loadPublicMenuSEO(ctx context.Context, restaurantID int, menuID int64) publicMenuSEO {
@@ -68,6 +68,14 @@ type publicMenuSEO struct {
 	SEOIntroEnglish string `json:"seo_intro_english,omitempty"`
 	SEOFAQ          string `json:"seo_faq,omitempty"`
 	SEOFAQEnglish   string `json:"seo_faq_english,omitempty"`
+	// Coordination id: menu_local_intent_content_v1 - dynamic text of the
+	// local-intent block; the template keeps the navigation buttons.
+	LocalIntentTitle             string `json:"local_intent_title,omitempty"`
+	LocalIntentTitleEnglish      string `json:"local_intent_title_english,omitempty"`
+	LocalIntentText              string `json:"local_intent_text,omitempty"`
+	LocalIntentTextEnglish       string `json:"local_intent_text_english,omitempty"`
+	LocalIntentConditions        string `json:"local_intent_conditions,omitempty"`
+	LocalIntentConditionsEnglish string `json:"local_intent_conditions_english,omitempty"`
 }
 
 func normalizeMenuSEOSlug(value string) (string, error) {
