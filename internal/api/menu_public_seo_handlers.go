@@ -81,8 +81,15 @@ func (s *Server) handleBOGroupMenusV2PatchSEO(w http.ResponseWriter, r *http.Req
 		{"seo_intro_english", "", 4000, "La introduccion SEO en ingles"},
 		{"seo_faq", "", 8000, "Las preguntas frecuentes"},
 		{"seo_faq_english", "", 8000, "Las preguntas frecuentes en ingles"},
+		// Coordination id: menu_local_intent_content_v1
+		{"local_intent_title", "", 180, "El titulo del bloque local"},
+		{"local_intent_title_english", "", 180, "El titulo del bloque local en ingles"},
+		{"local_intent_text", "", 4000, "El texto del bloque local"},
+		{"local_intent_text_english", "", 4000, "El texto del bloque local en ingles"},
+		{"local_intent_conditions", "", 4000, "Las condiciones del bloque local"},
+		{"local_intent_conditions_english", "", 4000, "Las condiciones del bloque local en ingles"},
 	}
-	values := make([]any, 0, 14)
+	values := make([]any, 0, 20)
 	values = append(values, nullIfEmptyMenuSEOSlug(slug))
 	for i := range fields {
 		fields[i].value, err = normalizeMenuSEOText(anyToString(input[fields[i].key]), fields[i].max, fields[i].label)
@@ -95,7 +102,7 @@ func (s *Server) handleBOGroupMenusV2PatchSEO(w http.ResponseWriter, r *http.Req
 	values = append(values, menuID, a.ActiveRestaurantID)
 	// RowsAffected==0 only triggers an existence COUNT, so matched-vs-changed
 	// rows give the same response; no changed-row predicate needed.
-	result, err := s.db.ExecContext(r.Context(), portableSQL(`UPDATE menus SET seo_slug = ?, seo_title = ?, seo_title_english = ?, seo_description = ?, seo_description_english = ?, seo_h1 = ?, seo_h1_english = ?, seo_intro = ?, seo_intro_english = ?, seo_faq = ?, seo_faq_english = ? WHERE id = ? AND restaurant_id = ?`), values...)
+	result, err := s.db.ExecContext(r.Context(), portableSQL(`UPDATE menus SET seo_slug = ?, seo_title = ?, seo_title_english = ?, seo_description = ?, seo_description_english = ?, seo_h1 = ?, seo_h1_english = ?, seo_intro = ?, seo_intro_english = ?, seo_faq = ?, seo_faq_english = ?, local_intent_title = ?, local_intent_title_english = ?, local_intent_text = ?, local_intent_text_english = ?, local_intent_conditions = ?, local_intent_conditions_english = ? WHERE id = ? AND restaurant_id = ?`), values...)
 	if err != nil {
 		var mysqlErr *mysql.MySQLError
 		// Same breadth as MySQL 1062 (any unique key; only idx_menus_restaurant_seo_slug is reachable).
