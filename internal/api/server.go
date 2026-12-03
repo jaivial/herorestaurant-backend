@@ -243,7 +243,8 @@ func (s *Server) Routes() http.Handler {
 			r.Use(s.boCache.Middleware(boSessionCookieName))
 		}
 		reservasGate := s.requireBOSection(boSectionReservas)
-		menusGate := s.requireBOSection(boSectionMenus)
+		// Coordination id: seo_item_persistent_pages_v1 - menu writes sync the dish pages.
+		menusGate := s.seoItemSyncAfterMenuWrite(s.requireBOSection(boSectionMenus))
 		ajustesGate := s.requireBOSection(boSectionAjustes)
 		miembrosGate := s.requireBOSection(boSectionMiembros)
 		fichajeGate := s.requireBOSection(boSectionFichaje)
@@ -2133,6 +2134,12 @@ func SPAHandler(staticDir string) http.Handler {
 		path := strings.Trim(r.URL.Path, "/")
 		if path == "" {
 			path = "index.html"
+		}
+		// Coordination id: seo_404_cleanup_v1 - internal page templates are
+		// never public pages (empty head, no canonical).
+		if path == "gift-shell.html" || path == "gone.html" {
+			serveSPAStatus(w, r, fsys, "404.html", http.StatusNotFound)
+			return
 		}
 		if strings.HasPrefix(path, "assets/") {
 			w.Header().Set("Cache-Control", "public, max-age=31536000, immutable")

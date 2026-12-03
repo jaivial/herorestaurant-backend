@@ -54,18 +54,17 @@ func (s *Server) loadSeoItemRouteAliases(ctx context.Context, restaurantID int) 
 	return out, rows.Err()
 }
 
-// resolveSeoItemAliases adds the old slugs to the redirects/gone of the
-// public payload. A slug that is again a live route is left alone.
+// resolveSeoItemAliases adds the old slugs to the redirects of the public
+// payload. A slug that is again a live route is left alone. Coordination id:
+// seo_item_persistent_pages_v1 - every route keeps its page, so an alias always
+// 301s to it (or to where the route itself redirects); 410 only when the route
+// row no longer exists.
 func resolveSeoItemAliases(aliases []seoRouteAlias, rows []seoRouteRow, redirects map[string]string, gone []string) []string {
 	byID := make(map[int64]seoRouteRow, len(rows))
 	live := make(map[string]bool, len(rows))
 	for _, row := range rows {
 		byID[row.id] = row
 		live[seoItemPath(row.entityType, row.slug)] = true
-	}
-	goneSet := make(map[string]bool, len(gone))
-	for _, path := range gone {
-		goneSet[path] = true
 	}
 	for _, a := range aliases {
 		path := seoItemPath(a.entityType, a.slug)
@@ -78,17 +77,11 @@ func resolveSeoItemAliases(aliases []seoRouteAlias, rows []seoRouteRow, redirect
 			continue
 		}
 		current := seoItemPath(row.entityType, row.slug)
-		switch {
-		case row.active || row.recentlyInactive:
-			redirects[path] = current
-		case redirects[current] != "":
-			redirects[path] = redirects[current]
-		default:
-			if !goneSet[current] {
-				log.Printf("[seo_item_slug_repair_v1] alias %s: route %d has no target", path, row.id)
-			}
-			gone = append(gone, path)
+		if target := redirects[current]; target != "" {
+			redirects[path] = target
+			continue
 		}
+		redirects[path] = current
 	}
 	return gone
 }

@@ -43,7 +43,9 @@ func TestResolveSeoItemAliases(t *testing.T) {
 	aliases := []seoRouteAlias{{seoItemTypeDish, "fide", 1}, {seoItemTypeDish, "olddi", 2}, {seoItemTypeDish, "ghost", 99}}
 	redirects := map[string]string{}
 	gone := resolveSeoItemAliases(aliases, rows, redirects, nil)
-	if redirects["/platos/fide"] != "/platos/fideua-de-pescado" || len(gone) != 2 {
+	// Coordination id: seo_item_persistent_pages_v1 - an unpublished route keeps
+	// its page, so its alias 301s to it; only a missing route row is gone.
+	if redirects["/platos/fide"] != "/platos/fideua-de-pescado" || redirects["/platos/olddi"] != "/platos/old-dish" || len(gone) != 1 {
 		t.Fatalf("redirects=%v gone=%v", redirects, gone)
 	}
 }

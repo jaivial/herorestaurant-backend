@@ -34,10 +34,19 @@ const (
 	seoItemTypeWine = "wine"
 )
 
-// seoItemUnavailableDays is how long an unpublished dish or wine keeps its page
-// live as "not available right now" before it redirects to its menu.
-// Coordination id: seo_item_unavailable_v1
-const seoItemUnavailableDays = 60
+// Coordination id: seo_item_persistent_pages_v1 - a dish or wine page never
+// disappears: once a route exists it answers 200 forever. While the dish is
+// switched off, out of its menu or even deleted, the page shows its last
+// published content (snapshot_json) as "not in the carta right now", and a
+// dish re-added to a menu (new row, same name) gets its old URL back.
+
+// seoPlaceholderSlugs are the names the backoffice gives a dish or wine before
+// it is typed ("Nuevo plato"). They never get a page of their own, and a route
+// created with one is renamed (301 alias) once the dish has its real name.
+// Coordination id: seo_item_persistent_pages_v1
+var seoPlaceholderSlugs = map[string]bool{"nuevo-plato": true, "new-dish": true, "nuevo-vino": true, "new-wine": true}
+
+func seoPlaceholderName(name string) bool { return seoPlaceholderSlugs[slugifySeoItem(name)] }
 
 // seoItemSlugLimit is the maximum length of a generated slug. It is cut at a
 // word boundary, never in the middle of a word.
@@ -143,9 +152,12 @@ type seoRouteRow struct {
 	// Coordination id: seo_item_slug_repair_v1 - slug before a repair; the
 	// old URL is kept as an alias that 301-redirects to the new one.
 	previousSlug string
-	// Coordination id: seo_item_unavailable_v1 - unpublished less than
-	// seoItemUnavailableDays ago: the page stays live as "not available".
-	recentlyInactive bool
+	// Coordination id: seo_item_persistent_pages_v1 - last published content,
+	// name key used to relink a re-added dish, and whether the slug was
+	// already repaired once (an alias points at the route).
+	snapshot string
+	nameKey  string
+	repaired bool
 }
 
 // slugifySeoItem turns a dish or wine name into a URL slug: lowercase, no
@@ -250,7 +262,20 @@ func seoMenuPath(menuID int64, menuTitle, seoSlug string) string {
 
 // seoDishSources loads the dishes of the public carta menus whose active flag
 // matches: 1 for the published routes, 0 for the unavailable ones.
+// Coordination id: seo_item_persistent_pages_v1 - active < 0 loads every dish
+// of the restaurant, in any menu and any state, to keep the content of the
+// pages whose dish is no longer published.
 func (s *Server) seoDishSources(ctx context.Context, restaurantID int, active int) ([]seoItemSource, error) {
+	filter := `
+		  AND d.active = ?
+		  AND m.active = 1
+		  AND m.is_draft = 0
+		  AND COALESCE(m.menu_public_active, 1) = 1
+		  AND m.menu_type IN (1, 2)`
+	args := []any{restaurantID, active}
+	if active < 0 {
+		filter, args = "", []any{restaurantID}
+	}
 	rows, err := s.db.QueryContext(ctx, nativeSQL(`
 		SELECT d.id,
 		       d.title_snapshot,
@@ -266,16 +291,12 @@ func (s *Server) seoDishSources(ctx context.Context, restaurantID int, active in
 		       m.id,
 		       COALESCE(m.menu_title, ''),
 		       COALESCE(m.seo_slug, ''),
+		       CASE WHEN m.active = 1 AND m.is_draft = 0 AND COALESCE(m.menu_public_active, 1) = 1 THEN 1 ELSE 0 END,
 		       COALESCE(d.updated_at, '')
 		FROM group_menu_section_dishes_v2 d
 		JOIN menus m ON m.id = d.menu_id AND m.restaurant_id = d.restaurant_id
 		LEFT JOIN group_menu_sections_v2 s ON s.id = d.section_id AND s.restaurant_id = d.restaurant_id
-		WHERE d.restaurant_id = ?
-		  AND d.active = ?
-		  AND m.active = 1
-		  AND m.is_draft = 0
-		  AND COALESCE(m.menu_public_active, 1) = 1
-		  AND m.menu_type IN (1, 2)
+		WHERE d.restaurant_id = ?`+filter+`
 		ORDER BY m.menu_type ASC, m.id ASC, d.position ASC, d.id ASC
 	`, `
 		SELECT d.id,
@@ -292,18 +313,14 @@ func (s *Server) seoDishSources(ctx context.Context, restaurantID int, active in
 		       m.id,
 		       COALESCE(m.menu_title, ''),
 		       COALESCE(m.seo_slug, ''),
+		       CASE WHEN m.active = 1 AND m.is_draft = 0 AND COALESCE(m.menu_public_active, 1) = 1 THEN 1 ELSE 0 END,
 		       COALESCE(to_char(d.updated_at AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS'), '')
 		FROM group_menu_section_dishes_v2 d
 		JOIN menus m ON m.id = d.menu_id AND m.restaurant_id = d.restaurant_id
 		LEFT JOIN group_menu_sections_v2 s ON s.id = d.section_id AND s.restaurant_id = d.restaurant_id
-		WHERE d.restaurant_id = ?
-		  AND d.active = ?
-		  AND m.active = 1
-		  AND m.is_draft = 0
-		  AND COALESCE(m.menu_public_active, 1) = 1
-		  AND m.menu_type IN (1, 2)
+		WHERE d.restaurant_id = ?`+filter+`
 		ORDER BY m.menu_type ASC, m.id ASC, d.position ASC, d.id ASC
-	`), restaurantID, active)
+	`), args...)
 	if err != nil {
 		return nil, err
 	}
@@ -324,6 +341,7 @@ func (s *Server) seoDishSources(ctx context.Context, restaurantID int, active in
 			displayTitle       string
 			menuID             int64
 			menuSEO            string
+			menuPublic         int
 			dishUpdated        string
 		)
 		if err := rows.Scan(
@@ -341,6 +359,7 @@ func (s *Server) seoDishSources(ctx context.Context, restaurantID int, active in
 			&menuID,
 			&source.menuTitle,
 			&menuSEO,
+			&menuPublic,
 			&dishUpdated,
 		); err != nil {
 			return nil, err
@@ -367,6 +386,10 @@ func (s *Server) seoDishSources(ctx context.Context, restaurantID int, active in
 			source.section = strings.TrimSpace(sectionTitle)
 		}
 		source.menuPath = seoMenuPath(menuID, source.menuTitle, menuSEO)
+		if menuPublic == 0 {
+			// The menu is not public: the page must not link to it.
+			source.menuPath = ""
+		}
 		sources = append(sources, source)
 		ids = append(ids, source.entityID)
 	}
@@ -386,6 +409,11 @@ func (s *Server) seoDishSources(ctx context.Context, restaurantID int, active in
 
 // seoWineSources loads the wines of the (global) wine list whose active flag matches.
 func (s *Server) seoWineSources(ctx context.Context, restaurantID int, active int) ([]seoItemSource, error) {
+	// Coordination id: seo_item_persistent_pages_v1 - active < 0: every wine.
+	filter, args := ` AND w.active = ?`, []any{restaurantID, active}
+	if active < 0 {
+		filter, args = "", []any{restaurantID}
+	}
 	rows, err := s.db.QueryContext(ctx, nativeSQL(`
 		SELECT w.id,
 		       w.nombre,
@@ -401,7 +429,7 @@ func (s *Server) seoWineSources(ctx context.Context, restaurantID int, active in
 		       COALESCE(w.updated_at, '')
 		FROM group_menu_wines_v2 w
 		LEFT JOIN legacy_wine_map l ON l.restaurant_id = w.restaurant_id AND l.v2_wine_id = w.id
-		WHERE w.restaurant_id = ? AND w.active = ?
+		WHERE w.restaurant_id = ?`+filter+`
 		ORDER BY w.tipo ASC, w.position ASC, w.id ASC
 	`, `
 		SELECT w.id,
@@ -418,9 +446,9 @@ func (s *Server) seoWineSources(ctx context.Context, restaurantID int, active in
 		       to_char(w.updated_at, 'YYYY-MM-DD HH24:MI:SS')
 		FROM group_menu_wines_v2 w
 		LEFT JOIN legacy_wine_map l ON l.restaurant_id = w.restaurant_id AND l.v2_wine_id = w.id
-		WHERE w.restaurant_id = ? AND w.active = ?
+		WHERE w.restaurant_id = ?`+filter+`
 		ORDER BY w.tipo COLLATE "es-x-icu" ASC, w.position ASC, w.id ASC
-	`), restaurantID, active)
+	`), args...)
 	if err != nil {
 		return nil, err
 	}
@@ -508,20 +536,22 @@ func (s *Server) seoWineSources(ctx context.Context, restaurantID int, active in
 // loadSeoRouteRows reads the registry of routes for a restaurant.
 func (s *Server) loadSeoRouteRows(ctx context.Context, restaurantID int) ([]seoRouteRow, error) {
 	// PG: updated_at is a naive DATETIME (COALESCE(datetime,'') renders the
-	// MySQL text form); the recent-inactive flag keeps MySQL's 1/0 with NULL
-	// inactive_since -> 0 and NOW() = UTC statement second.
+	// MySQL text form). Coordination id: seo_item_persistent_pages_v1 - the
+	// snapshot, the name key and the "already repaired" flag (an alias exists).
 	rows, err := s.db.QueryContext(ctx, portableSQL(sqlFragment(`
-		SELECT id, entity_type, entity_id, slug, slug_locked, COALESCE(seo_title, ''), COALESCE(seo_description, ''), active, COALESCE(updated_at, ''),
-		       COALESCE(inactive_since >= NOW() - INTERVAL `+strconv.Itoa(seoItemUnavailableDays)+` DAY, 0)
-		FROM seo_item_routes
-		WHERE restaurant_id = ?
-		ORDER BY id ASC
+		SELECT r.id, r.entity_type, r.entity_id, r.slug, r.slug_locked, COALESCE(r.seo_title, ''), COALESCE(r.seo_description, ''), r.active, COALESCE(r.updated_at, ''),
+		       COALESCE(r.snapshot_json, ''), COALESCE(r.name_key, ''),
+		       CASE WHEN EXISTS (SELECT 1 FROM seo_item_route_aliases a WHERE a.restaurant_id = r.restaurant_id AND a.route_id = r.id) THEN 1 ELSE 0 END
+		FROM seo_item_routes r
+		WHERE r.restaurant_id = ?
+		ORDER BY r.id ASC
 	`, `
-		SELECT id, entity_type, entity_id, slug, slug_locked, COALESCE(seo_title, ''), COALESCE(seo_description, ''), active, to_char(updated_at, 'YYYY-MM-DD HH24:MI:SS'),
-		       CASE WHEN inactive_since >= (date_trunc('second', statement_timestamp()) AT TIME ZONE 'UTC') - `+strconv.Itoa(seoItemUnavailableDays)+` * INTERVAL '1 day' THEN 1 ELSE 0 END
-		FROM seo_item_routes
-		WHERE restaurant_id = ?
-		ORDER BY id ASC
+		SELECT r.id, r.entity_type, r.entity_id, r.slug, r.slug_locked, COALESCE(r.seo_title, ''), COALESCE(r.seo_description, ''), r.active, to_char(r.updated_at, 'YYYY-MM-DD HH24:MI:SS'),
+		       COALESCE(r.snapshot_json, ''), COALESCE(r.name_key, ''),
+		       CASE WHEN EXISTS (SELECT 1 FROM seo_item_route_aliases a WHERE a.restaurant_id = r.restaurant_id AND a.route_id = r.id) THEN 1 ELSE 0 END
+		FROM seo_item_routes r
+		WHERE r.restaurant_id = ?
+		ORDER BY r.id ASC
 	`)), restaurantID)
 	if err != nil {
 		return nil, err
@@ -532,13 +562,13 @@ func (s *Server) loadSeoRouteRows(ctx context.Context, restaurantID int) ([]seoR
 		var row seoRouteRow
 		var active int
 		var slugLocked int
-		var recent int
-		if err := rows.Scan(&row.id, &row.entityType, &row.entityID, &row.slug, &slugLocked, &row.seoTitle, &row.seoDescription, &active, &row.updatedAt, &recent); err != nil {
+		var repaired int
+		if err := rows.Scan(&row.id, &row.entityType, &row.entityID, &row.slug, &slugLocked, &row.seoTitle, &row.seoDescription, &active, &row.updatedAt, &row.snapshot, &row.nameKey, &repaired); err != nil {
 			return nil, err
 		}
 		row.active = active != 0
 		row.slugLocked = slugLocked != 0
-		row.recentlyInactive = !row.active && recent != 0
+		row.repaired = repaired != 0
 		out = append(out, row)
 	}
 	return out, rows.Err()
@@ -551,21 +581,51 @@ func (s *Server) loadSeoRouteRows(ctx context.Context, restaurantID int) ([]seoR
 func seoItemRoutes(existing []seoRouteRow, sources []seoItemSource) (routes []seoItemRoute, inserts []seoRouteRow, updates []seoRouteRow, usedKeys []string) {
 	byID := make(map[string]seoRouteRow, len(existing))
 	bySlug := make(map[string]seoRouteRow, len(existing))
+	byName := make(map[string]seoRouteRow, len(existing))
 	used := make(map[string]bool, len(existing))
+	live := make(map[string]bool, len(sources))
+	for _, source := range sources {
+		live[seoRouteKey(source.entityType, source.entityID)] = true
+	}
 	for _, row := range existing {
 		byID[seoRouteKey(row.entityType, row.entityID)] = row
 		bySlug[seoSlugKey(row.entityType, row.slug)] = row
 		used[seoSlugKey(row.entityType, row.slug)] = true
+		// The oldest route of a name wins (rows come ordered by id).
+		if key := seoSlugKey(row.entityType, seoRowNameKey(row)); !seoPlaceholderSlugs[seoRowNameKey(row)] {
+			if _, taken := byName[key]; !taken {
+				byName[key] = row
+			}
+		}
 	}
 
 	for _, source := range sources {
+		if seoPlaceholderName(source.name) {
+			continue
+		}
 		key := seoRouteKey(source.entityType, source.entityID)
 		row, found := byID[key]
 		if !found {
 			slug := slugifySeoItem(source.name)
-			if existingRow, clash := bySlug[seoSlugKey(source.entityType, slug)]; clash {
-				// Same name, another entity (the same dish in two menus): one page.
+			existingRow, clash := byName[seoSlugKey(source.entityType, slug)]
+			if !clash {
+				existingRow, clash = bySlug[seoSlugKey(source.entityType, slug)]
+			}
+			if clash {
+				// Same name, another entity (the same dish in two menus, or a
+				// dish removed and added again): one page, the old URL.
 				row = existingRow
+				// Coordination id: seo_item_persistent_pages_v1 - the route
+				// follows the live dish when its own entity is gone, so the
+				// next sync finds it by id.
+				if row.id > 0 && !live[seoRouteKey(row.entityType, row.entityID)] {
+					delete(byID, seoRouteKey(row.entityType, row.entityID))
+					row.entityID = source.entityID
+					byID[key] = row
+					byName[seoSlugKey(row.entityType, slug)] = row
+					bySlug[seoSlugKey(row.entityType, row.slug)] = row
+					updates = append(updates, row)
+				}
 			} else {
 				candidate := slug
 				for suffix := 2; used[seoSlugKey(source.entityType, candidate)]; suffix++ {
@@ -589,8 +649,8 @@ func seoItemRoutes(existing []seoRouteRow, sources []seoItemSource) (routes []se
 		// name was still being typed in the backoffice (fide, fideg, elige...)
 		// is repaired too; the old URL becomes a 301 alias.
 		if row.id > 0 && !row.slugLocked && (legacySeoSlug(row.slug, source.name) ||
-			(row.entityID == source.entityID && incompleteSeoSlug(row.slug, source.name))) &&
-			!seoItemRoutesRepaired(existing, row.id) {
+			(row.entityID == source.entityID && (incompleteSeoSlug(row.slug, source.name) || seoPlaceholderSlugs[row.slug]))) &&
+			!row.repaired {
 			repaired := slugifySeoItem(source.name)
 			if repaired != row.slug {
 				candidate := repaired
@@ -621,10 +681,148 @@ func seoItemRoutes(existing []seoRouteRow, sources []seoItemSource) (routes []se
 func seoItemRoutesRepaired(existing []seoRouteRow, routeID int64) bool {
 	for _, row := range existing {
 		if row.id == routeID {
-			return row.previousSlug != ""
+			// Coordination id: seo_item_persistent_pages_v1 - read from the
+			// aliases table: previousSlug only lives during one sync.
+			return row.repaired || row.previousSlug != ""
 		}
 	}
 	return false
+}
+
+// seoDescriptionKey identifies a description long enough to be specific to one
+// dish (two pages with it are the same dish). Coordination id:
+// seo_item_persistent_pages_v1
+func seoDescriptionKey(entityType, description string) string {
+	value := strings.Join(strings.Fields(strings.ToLower(description)), " ")
+	if len(value) < 40 {
+		return ""
+	}
+	return entityType + "/" + value
+}
+
+// seoRowNameKey is the name key of a route: the stored one, or the one of its
+// snapshot name, or its slug for the routes created before the snapshots.
+// Coordination id: seo_item_persistent_pages_v1
+func seoRowNameKey(row seoRouteRow) string {
+	if row.nameKey != "" {
+		return row.nameKey
+	}
+	if snap, ok := decodeSeoItemSnapshot(row.snapshot); ok && snap.Name != "" {
+		return slugifySeoItem(snap.Name)
+	}
+	return row.slug
+}
+
+// seoItemSnapshot is the content a route last published. It is what the page
+// shows once the dish or the wine is no longer in the carta.
+// Coordination id: seo_item_persistent_pages_v1
+type seoItemSnapshot struct {
+	Name            string   `json:"name"`
+	NameEN          string   `json:"name_en,omitempty"`
+	Description     string   `json:"description,omitempty"`
+	DescriptionEN   string   `json:"description_en,omitempty"`
+	Price           *float64 `json:"price,omitempty"`
+	Allergens       []string `json:"allergens,omitempty"`
+	Photo           string   `json:"photo,omitempty"`
+	Section         string   `json:"section,omitempty"`
+	MenuTitle       string   `json:"menu_title,omitempty"`
+	MenuPath        string   `json:"menu_path,omitempty"`
+	Tipo            string   `json:"tipo,omitempty"`
+	Bodega          string   `json:"bodega,omitempty"`
+	Denominacion    string   `json:"denominacion,omitempty"`
+	Graduacion      *float64 `json:"graduacion,omitempty"`
+	Anyo            string   `json:"anyo,omitempty"`
+	SupplementPrice *float64 `json:"supplement_price,omitempty"`
+	LegacyNum       int64    `json:"legacy_num,omitempty"`
+	UpdatedAt       string   `json:"updated_at,omitempty"`
+}
+
+func encodeSeoItemSnapshot(source seoItemSource) string {
+	data, err := json.Marshal(seoItemSnapshot{
+		Name: source.name, NameEN: source.nameEN, Description: source.description, DescriptionEN: source.descriptionEN,
+		Price: source.price, Allergens: source.allergens, Photo: source.photo, Section: source.section,
+		MenuTitle: source.menuTitle, MenuPath: source.menuPath, Tipo: source.tipo, Bodega: source.bodega,
+		Denominacion: source.denominacion, Graduacion: source.graduacion, Anyo: source.anyo,
+		SupplementPrice: source.supplementPrice, LegacyNum: source.legacyNum, UpdatedAt: source.updatedAt,
+	})
+	if err != nil {
+		return ""
+	}
+	return string(data)
+}
+
+func decodeSeoItemSnapshot(raw string) (seoItemSnapshot, bool) {
+	var snap seoItemSnapshot
+	if strings.TrimSpace(raw) == "" || json.Unmarshal([]byte(raw), &snap) != nil {
+		return snap, false
+	}
+	return snap, true
+}
+
+// seoSourceFromRow rebuilds the content of a route whose dish or wine is no
+// longer loaded: from its snapshot or, for the routes created before the
+// snapshots existed, from its slug (the page still answers 200).
+func seoSourceFromRow(row seoRouteRow) seoItemSource {
+	source := seoItemSource{entityType: row.entityType, entityID: row.entityID, allergens: []string{}}
+	if snap, ok := decodeSeoItemSnapshot(row.snapshot); ok {
+		source.name, source.nameEN, source.description, source.descriptionEN = snap.Name, snap.NameEN, snap.Description, snap.DescriptionEN
+		source.price, source.photo, source.section = snap.Price, snap.Photo, snap.Section
+		source.menuTitle, source.menuPath, source.tipo, source.bodega = snap.MenuTitle, snap.MenuPath, snap.Tipo, snap.Bodega
+		source.denominacion, source.graduacion, source.anyo = snap.Denominacion, snap.Graduacion, snap.Anyo
+		source.supplementPrice, source.legacyNum, source.updatedAt = snap.SupplementPrice, snap.LegacyNum, snap.UpdatedAt
+		if snap.Allergens != nil {
+			source.allergens = snap.Allergens
+		}
+	}
+	if strings.TrimSpace(source.name) == "" {
+		name := strings.ReplaceAll(row.slug, "-", " ")
+		if name != "" {
+			name = strings.ToUpper(name[:1]) + name[1:]
+		}
+		source.name = name
+	}
+	return source
+}
+
+// seoItemSnapshotUpdates returns the routes whose stored snapshot or name key
+// differ from the live content of the entity that owns them. Only the owner
+// writes, so two dishes sharing a page never overwrite each other on every
+// request. Coordination id: seo_item_persistent_pages_v1
+func seoItemSnapshotUpdates(existing []seoRouteRow, sources []seoItemSource) []seoRouteRow {
+	byID := make(map[string]seoRouteRow, len(existing))
+	for _, row := range existing {
+		byID[seoRouteKey(row.entityType, row.entityID)] = row
+	}
+	out := []seoRouteRow{}
+	seen := map[int64]bool{}
+	for _, source := range sources {
+		row, ok := byID[seoRouteKey(source.entityType, source.entityID)]
+		if !ok || seen[row.id] {
+			continue
+		}
+		seen[row.id] = true
+		snapshot, nameKey := encodeSeoItemSnapshot(source), slugifySeoItem(source.name)
+		if snapshot == "" || (snapshot == row.snapshot && nameKey == row.nameKey) {
+			continue
+		}
+		row.snapshot, row.nameKey = snapshot, nameKey
+		out = append(out, row)
+	}
+	return out
+}
+
+// saveSeoItemSnapshots stores the snapshots computed by seoItemSnapshotUpdates.
+func (s *Server) saveSeoItemSnapshots(ctx context.Context, restaurantID int, rows []seoRouteRow) {
+	for _, row := range rows {
+		if _, err := s.db.ExecContext(ctx, portableSQL(`
+			UPDATE seo_item_routes SET snapshot_json = ?, name_key = ? WHERE restaurant_id = ? AND id = ?
+		`), row.snapshot, row.nameKey, restaurantID, row.id); err != nil {
+			log.Printf("[seo_item_persistent_pages_v1] snapshot restaurant=%d route=%d: %v", restaurantID, row.id, err)
+		}
+	}
+	if len(rows) > 0 {
+		log.Printf("[seo_item_persistent_pages_v1] restaurant=%d snapshots=%d", restaurantID, len(rows))
+	}
 }
 
 func buildSeoItemRoute(row seoRouteRow, source seoItemSource, active bool) seoItemRoute {
@@ -692,12 +890,18 @@ func (s *Server) persistSeoItemRoutes(ctx context.Context, restaurantID int, ins
 		}
 	}
 	for _, row := range updates {
+		// Coordination id: seo_item_persistent_pages_v1 - entity_id moves too
+		// when a re-added dish takes over its old page.
 		if _, err := s.db.ExecContext(ctx, portableSQL(`
-			UPDATE seo_item_routes SET slug = ? WHERE restaurant_id = ? AND id = ?
-		`), []any{row.slug, restaurantID, row.id}...); err != nil {
+			UPDATE seo_item_routes SET slug = ?, entity_id = ? WHERE restaurant_id = ? AND id = ?
+		`), []any{row.slug, row.entityID, restaurantID, row.id}...); err != nil {
 			return err
 		}
 		s.saveSeoItemRouteAlias(ctx, restaurantID, row)
+	}
+	if len(usedKeys) == 0 {
+		// Nothing published (empty carta): keep every route as it is.
+		return nil
 	}
 	placeholders := strings.TrimSuffix(strings.Repeat("?,", len(usedKeys)), ",")
 	args := make([]any, 0, len(usedKeys)+1)
@@ -710,7 +914,7 @@ func (s *Server) persistSeoItemRoutes(ctx context.Context, restaurantID int, ins
 	// error on both, as in the source.
 	if _, err := s.db.ExecContext(ctx, portableSQL(`
 		UPDATE seo_item_routes SET active = 1, inactive_since = NULL
-		WHERE restaurant_id = ? AND CONCAT(entity_type, '/', entity_id) IN (`+placeholders+`)
+		WHERE restaurant_id = ? AND (active <> 1 OR inactive_since IS NOT NULL) AND CONCAT(entity_type, '/', entity_id) IN (`+placeholders+`)
 	`), args...); err != nil {
 		return err
 	}
@@ -815,23 +1019,28 @@ func (s *Server) seoItemRoutesPayload(ctx context.Context, restaurantID int) ([]
 		return nil, err
 	}
 	routes, _, _, _ = seoItemRoutes(existing, sources)
+	// Coordination id: seo_item_persistent_pages_v1 - keep the last published
+	// content of every route, so its page survives the dish.
+	s.saveSeoItemSnapshots(ctx, restaurantID, seoItemSnapshotUpdates(existing, sources))
 	return routes, nil
 }
 
-// seoInactiveItemRoutes resolves the unpublished routes: the recent ones keep
-// a live page (unavailable), the older ones redirect to their menu (wines to
-// /vinos), and the ones whose menu is gone too answer 410.
-// Coordination id: seo_item_unavailable_v1
+// seoInactiveItemRoutes resolves the unpublished routes. Every one keeps a
+// live page (200, "not in the carta right now") with the current content of
+// its dish or wine, or the last one it published. A route created before the
+// snapshots whose entity no longer exists redirects (301) to the live page of
+// the same name when there is one; there is no 410 for a dish page.
+// Coordination id: seo_item_persistent_pages_v1 (replaces seo_item_unavailable_v1)
 func (s *Server) seoInactiveItemRoutes(ctx context.Context, restaurantID int) (unavailable []seoItemRoute, redirects map[string]string, gone []string, err error) {
 	rows, err := s.loadSeoRouteRows(ctx, restaurantID)
 	if err != nil {
 		return nil, nil, nil, err
 	}
-	dishes, err := s.seoDishSources(ctx, restaurantID, 0)
+	dishes, err := s.seoDishSources(ctx, restaurantID, -1)
 	if err != nil {
 		return nil, nil, nil, err
 	}
-	wines, err := s.seoWineSources(ctx, restaurantID, 0)
+	wines, err := s.seoWineSources(ctx, restaurantID, -1)
 	if err != nil {
 		return nil, nil, nil, err
 	}
@@ -842,29 +1051,83 @@ func (s *Server) seoInactiveItemRoutes(ctx context.Context, restaurantID int) (u
 			sources[key] = source
 		}
 	}
+	liveByName := map[string]string{}
+	liveByDescription := map[string]string{}
+	for _, row := range rows {
+		key := seoSlugKey(row.entityType, seoRowNameKey(row))
+		if _, taken := liveByName[key]; row.active && !taken {
+			liveByName[key] = seoItemPath(row.entityType, row.slug)
+		}
+		if snap, ok := decodeSeoItemSnapshot(row.snapshot); ok && row.active {
+			if d := seoDescriptionKey(row.entityType, snap.Description); d != "" && liveByDescription[d] == "" {
+				liveByDescription[d] = seoItemPath(row.entityType, row.slug)
+			}
+		}
+	}
 	unavailable = []seoItemRoute{}
 	redirects = map[string]string{}
 	gone = []string{}
+	firstSnapshots := []seoItemSource{}
 	for _, row := range rows {
 		if row.active {
 			continue
 		}
 		path := seoItemPath(row.entityType, row.slug)
 		source, ok := sources[seoRouteKey(row.entityType, row.entityID)]
-		target := source.menuPath
-		if row.entityType == seoItemTypeWine {
-			target = "/vinos"
+		if seoPlaceholderSlugs[row.slug] {
+			// A placeholder ("Nuevo plato") is not a dish: its URL goes to
+			// the menu it was in. Coordination id: seo_item_persistent_pages_v1
+			target := source.menuPath
+			if !ok {
+				target = seoSourceFromRow(row).menuPath
+			}
+			if target == "" && row.entityType == seoItemTypeWine {
+				target = "/vinos"
+			}
+			if target != "" {
+				redirects[path] = target
+			} else {
+				gone = append(gone, path)
+			}
+			continue
 		}
 		switch {
-		case !ok || target == "":
-			gone = append(gone, path)
-		case row.recentlyInactive:
-			unavailable = append(unavailable, buildSeoItemRoute(row, source, false))
+		case ok:
+			// The entity still exists (switched off or in a hidden menu).
+			if row.snapshot == "" {
+				firstSnapshots = append(firstSnapshots, source)
+			} else if snap, has := decodeSeoItemSnapshot(row.snapshot); has && source.menuPath == "" {
+				// Keep the link to the menu it was last published in.
+				source.menuPath, source.menuTitle = snap.MenuPath, snap.MenuTitle
+			}
+		case row.snapshot != "":
+			source = seoSourceFromRow(row)
 		default:
-			redirects[path] = target
+			if target := liveByName[seoSlugKey(row.entityType, seoRowNameKey(row))]; target != "" && target != path {
+				redirects[path] = target
+				continue
+			}
+			source = seoSourceFromRow(row)
 		}
+		if row.entityType == seoItemTypeWine && source.menuPath == "" {
+			source.menuPath = "/vinos"
+		}
+		// The same dish published again under another page (same name or
+		// the same description): one page, the live one.
+		if target := liveByName[seoSlugKey(row.entityType, slugifySeoItem(source.name))]; target != "" && target != path {
+			redirects[path] = target
+			continue
+		}
+		if target := liveByDescription[seoDescriptionKey(row.entityType, source.description)]; target != "" && target != path {
+			redirects[path] = target
+			continue
+		}
+		unavailable = append(unavailable, buildSeoItemRoute(row, source, false))
 	}
-	// Coordination id: seo_item_slug_repair_v1 - old slugs: 301 or 410.
+	// A route switched off before the snapshots existed stores its content
+	// the first time it is seen here.
+	s.saveSeoItemSnapshots(ctx, restaurantID, seoItemSnapshotUpdates(rows, firstSnapshots))
+	// Coordination id: seo_item_slug_repair_v1 - old slugs: 301.
 	if aliases, aliasErr := s.loadSeoItemRouteAliases(ctx, restaurantID); aliasErr != nil {
 		log.Printf("[seo_item_slug_repair_v1] aliases restaurant=%d: %v", restaurantID, aliasErr)
 	} else {
@@ -888,11 +1151,11 @@ func (s *Server) handlePublicSeoItemRoutes(w http.ResponseWriter, r *http.Reques
 	}
 	unavailable, redirects, gone, err := s.seoInactiveItemRoutes(r.Context(), restaurantID)
 	if err != nil {
-		log.Printf("[seo_item_unavailable_v1] inactive routes failed for restaurant %d: %v", restaurantID, err)
+		log.Printf("[seo_item_persistent_pages_v1] inactive routes failed for restaurant %d: %v", restaurantID, err)
 		httpx.WriteJSON(w, http.StatusInternalServerError, map[string]any{"success": false, "message": "Error reading item routes"})
 		return
 	}
-	log.Printf("[seo_item_unavailable_v1] restaurant=%d active=%d unavailable=%d redirects=%d gone=%d", restaurantID, len(routes), len(unavailable), len(redirects), len(gone))
+	log.Printf("[seo_item_persistent_pages_v1] restaurant=%d active=%d unavailable=%d redirects=%d gone=%d", restaurantID, len(routes), len(unavailable), len(redirects), len(gone))
 	httpx.WriteJSON(w, http.StatusOK, map[string]any{"success": true, "items": routes, "unavailable": unavailable, "redirects": redirects, "gone": gone})
 }
 
