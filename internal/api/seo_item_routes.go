@@ -689,6 +689,17 @@ func seoItemRoutesRepaired(existing []seoRouteRow, routeID int64) bool {
 	return false
 }
 
+// seoDescriptionKey identifies a description long enough to be specific to one
+// dish (two pages with it are the same dish). Coordination id:
+// seo_item_persistent_pages_v1
+func seoDescriptionKey(entityType, description string) string {
+	value := strings.Join(strings.Fields(strings.ToLower(description)), " ")
+	if len(value) < 40 {
+		return ""
+	}
+	return entityType + "/" + value
+}
+
 // seoRowNameKey is the name key of a route: the stored one, or the one of its
 // snapshot name, or its slug for the routes created before the snapshots.
 // Coordination id: seo_item_persistent_pages_v1
@@ -1041,10 +1052,16 @@ func (s *Server) seoInactiveItemRoutes(ctx context.Context, restaurantID int) (u
 		}
 	}
 	liveByName := map[string]string{}
+	liveByDescription := map[string]string{}
 	for _, row := range rows {
 		key := seoSlugKey(row.entityType, seoRowNameKey(row))
 		if _, taken := liveByName[key]; row.active && !taken {
 			liveByName[key] = seoItemPath(row.entityType, row.slug)
+		}
+		if snap, ok := decodeSeoItemSnapshot(row.snapshot); ok && row.active {
+			if d := seoDescriptionKey(row.entityType, snap.Description); d != "" && liveByDescription[d] == "" {
+				liveByDescription[d] = seoItemPath(row.entityType, row.slug)
+			}
 		}
 	}
 	unavailable = []seoItemRoute{}
@@ -1094,6 +1111,16 @@ func (s *Server) seoInactiveItemRoutes(ctx context.Context, restaurantID int) (u
 		}
 		if row.entityType == seoItemTypeWine && source.menuPath == "" {
 			source.menuPath = "/vinos"
+		}
+		// The same dish published again under another page (same name or
+		// the same description): one page, the live one.
+		if target := liveByName[seoSlugKey(row.entityType, slugifySeoItem(source.name))]; target != "" && target != path {
+			redirects[path] = target
+			continue
+		}
+		if target := liveByDescription[seoDescriptionKey(row.entityType, source.description)]; target != "" && target != path {
+			redirects[path] = target
+			continue
 		}
 		unavailable = append(unavailable, buildSeoItemRoute(row, source, false))
 	}

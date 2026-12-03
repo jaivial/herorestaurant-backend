@@ -2135,6 +2135,12 @@ func SPAHandler(staticDir string) http.Handler {
 		if path == "" {
 			path = "index.html"
 		}
+		// Coordination id: seo_404_cleanup_v1 - internal page templates are
+		// never public pages (empty head, no canonical).
+		if path == "gift-shell.html" || path == "gone.html" {
+			serveSPAStatus(w, r, fsys, "404.html", http.StatusNotFound)
+			return
+		}
 		if strings.HasPrefix(path, "assets/") {
 			w.Header().Set("Cache-Control", "public, max-age=31536000, immutable")
 		}
