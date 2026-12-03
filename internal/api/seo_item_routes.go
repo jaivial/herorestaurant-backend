@@ -589,7 +589,8 @@ func seoItemRoutes(existing []seoRouteRow, sources []seoItemSource) (routes []se
 		// name was still being typed in the backoffice (fide, fideg, elige...)
 		// is repaired too; the old URL becomes a 301 alias.
 		if row.id > 0 && !row.slugLocked && (legacySeoSlug(row.slug, source.name) ||
-			(row.entityID == source.entityID && incompleteSeoSlug(row.slug, source.name))) {
+			(row.entityID == source.entityID && incompleteSeoSlug(row.slug, source.name))) &&
+			!seoItemRoutesRepaired(existing, row.id) {
 			repaired := slugifySeoItem(source.name)
 			if repaired != row.slug {
 				candidate := repaired
@@ -609,6 +610,21 @@ func seoItemRoutes(existing []seoRouteRow, sources []seoItemSource) (routes []se
 		routes = append(routes, buildSeoItemRoute(row, source, true))
 	}
 	return routes, inserts, updates, usedKeys
+}
+
+// seoItemRoutesRepaired reports whether the route already went through the slug
+// repair once. Coordination id: seo_item_slug_repair_v1 - the repair runs at
+// most once per route: when the name is shared by another entity whose route
+// holds the plain slug, the repaired slug has a suffix and would otherwise be
+// repaired again on every request (arroz-2 -> arroz-3 -> ...), with each
+// concurrent request rewriting the row to a different suffix.
+func seoItemRoutesRepaired(existing []seoRouteRow, routeID int64) bool {
+	for _, row := range existing {
+		if row.id == routeID {
+			return row.previousSlug != ""
+		}
+	}
+	return false
 }
 
 func buildSeoItemRoute(row seoRouteRow, source seoItemSource, active bool) seoItemRoute {
