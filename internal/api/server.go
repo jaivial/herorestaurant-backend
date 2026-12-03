@@ -243,7 +243,8 @@ func (s *Server) Routes() http.Handler {
 			r.Use(s.boCache.Middleware(boSessionCookieName))
 		}
 		reservasGate := s.requireBOSection(boSectionReservas)
-		menusGate := s.requireBOSection(boSectionMenus)
+		// Coordination id: seo_item_persistent_pages_v1 - menu writes sync the dish pages.
+		menusGate := s.seoItemSyncAfterMenuWrite(s.requireBOSection(boSectionMenus))
 		ajustesGate := s.requireBOSection(boSectionAjustes)
 		miembrosGate := s.requireBOSection(boSectionMiembros)
 		fichajeGate := s.requireBOSection(boSectionFichaje)

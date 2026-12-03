@@ -96,7 +96,10 @@ func (s *Server) giftSEOHandler(staticDir string, next http.Handler) http.Handle
 			st := s.giftSEOLoad(r.Context(), r)
 			if st.ready && len(st.products) > 0 {
 				log.Printf("[gift_cards_seo_routes_v1] redirect %s -> /tarjetas-regalo", path)
-				seoRedirect(w, r, "/tarjetas-regalo")
+				// Absolute canonical target: the bare host must not keep a
+				// relative redirect (it would serve the catalogue on the
+				// apex domain). Coordination id: seo_canonical_host_v1
+				seoRedirect(w, r, st.origin+strings.TrimSuffix(path, bare)+"/tarjetas-regalo")
 				return
 			}
 			next.ServeHTTP(w, r)
