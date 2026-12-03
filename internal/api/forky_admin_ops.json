@@ -2766,6 +2766,7 @@
    "write": true,
    "risk": "medium",
    "description": "POST /config/salons/day-status (handleBOConfigSalonsDayStatusSet)",
+   "body": "Abre o cierra UN salón en UNA fecha: {date:\"YYYY-MM-DD\" (obligatorio), salonId:int (obligatorio, de admin_get_config_salons), active:boolean (obligatorio)}. Si active coincide con el estado global del salón borra el override del día; si no, lo guarda. Devuelve {success, date, salons} con el estado efectivo de esa fecha.",
    "screens": []
   },
   {
@@ -2781,6 +2782,7 @@
    "write": true,
    "risk": "high",
    "description": "DELETE /config/salons/{salonId} (handleBOConfigSalonsDelete)",
+   "body": "Sin body. Elimina el salón salonId (y sus overrides por fecha). Devuelve {success}.",
    "screens": []
   },
   {
@@ -2796,6 +2798,7 @@
    "write": true,
    "risk": "medium",
    "description": "PUT /config/salons/{salonId} (handleBOConfigSalonsUpdate)",
+   "body": "Edita el salón salonId (mismos campos que POST). {floorId:int (obligatorio; id de la planta, sale de admin_get_config_floors), name:string (obligatorio, ≤120), hasCapacityLimit:boolean (si true el aforo del salón cuenta contra el aforo de la planta), capacityLimit:int personas (0-2000; sin límite usa el valor por defecto 45), isActive:boolean (por defecto true), date?:\"YYYY-MM-DD\"}. OJO: date aquí solo se usa para validar aforo y devolver la lista de esa fecha; NO cambia la fecha a la que pertenece el salón. Devuelve {success, salon, salons}.",
    "screens": []
   },
   {
@@ -2811,6 +2814,7 @@
    "write": false,
    "risk": "low",
    "description": "GET /config/salons (handleBOConfigSalonsList)",
+   "body": "Sin body. query: date=YYYY-MM-DD opcional (con date devuelve cada salón con su estado EFECTIVO ese día: el override del día si existe, si no el global). Cada salón trae id, floorId, floorNumber, floorName, name, hasCapacityLimit, capacityLimit, isActive, displayOrder y dateScoped (la fecha a la que pertenece, vacío = salón global).",
    "screens": []
   },
   {
@@ -2826,6 +2830,7 @@
    "write": true,
    "risk": "medium",
    "description": "POST /config/salons (handleBOConfigSalonsCreate)",
+   "body": "Crea un salón. {floorId:int (obligatorio; id de la planta, sale de admin_get_config_floors), name:string (obligatorio, ≤120), hasCapacityLimit:boolean (si true el aforo del salón cuenta contra el aforo de la planta), capacityLimit:int personas (0-2000; sin límite usa el valor por defecto 45), isActive:boolean (por defecto true), date?:\"YYYY-MM-DD\"}. date: si viene, el salón existe SOLO para esa fecha (date-scoped; úsalo para montar un salón extra un día concreto); sin date es un salón global. El aforo del salón no puede pasar del aforo restante de la planta ese día. Devuelve {success, salon, salons}.",
    "screens": []
   },
   {
