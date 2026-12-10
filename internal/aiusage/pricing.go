@@ -36,7 +36,10 @@ type Pricing struct {
 	Flat     bool   `json:"flat"`
 }
 
-// MiniMax M3.1 Flash is the only model the product calls.
+// MiniMax M3.1 Flash is the default model the product calls. MiniMax-M4 is
+// selectable for the WhatsApp bot but has no published rate in this catalogue
+// yet, so its usage rows stay unpriced ("sin tarifa") until a real price is
+// known; Normalize still maps its aliases to the canonical identity.
 var miniMaxM31Flash = Pricing{
 	Provider: "minimax",
 	Model:    "MiniMax-M3.1-Flash",
@@ -97,6 +100,9 @@ func Normalize(provider, model string) (string, string) {
 	}
 	if lower == "minimax-m3" {
 		return "minimax", "MiniMax-M3"
+	}
+	if lower == "minimax-m4" {
+		return "minimax", "MiniMax-M4"
 	}
 	return p, m
 }
