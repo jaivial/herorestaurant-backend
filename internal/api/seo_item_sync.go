@@ -29,6 +29,11 @@ func (s *Server) scheduleSeoItemSync(restaurantID int) {
 		defer cancel()
 		log.Printf("[seo_item_persistent_pages_v1] sync after menu write restaurant=%d", restaurantID)
 		s.syncSeoItemRoutes(ctx, restaurantID)
+		// Coordination id: seo_live_index_v1 - the live sitemap and the live
+		// item status codes must not keep serving the previous snapshot.
+		if live := s.seoLiveIndex.Load(); live != nil {
+			live.invalidate()
+		}
 	}
 	timer := time.AfterFunc(seoItemSyncDelay, run)
 	if previous, loaded := seoItemSyncTimers.Swap(restaurantID, timer); loaded {

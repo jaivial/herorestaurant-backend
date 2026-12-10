@@ -16,6 +16,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/go-chi/chi/v5"
@@ -44,6 +45,10 @@ type Server struct {
 	rateMu                sync.Mutex
 	spaOnce               sync.Once
 	spaHandler            http.Handler
+	// seoLiveIndex is the live public index (sitemap + item route status
+	// codes). Read from the sync timer goroutine, so it is an atomic pointer.
+	// Coordination id: seo_live_index_v1
+	seoLiveIndex atomic.Pointer[seoLiveIndex]
 	// fichajeMu serializes check-then-write clock operations. The active-entry
 	// invariant must hold even when two kiosk requests arrive concurrently.
 	fichajeMu sync.Mutex
@@ -2061,12 +2066,34 @@ func serveSPAStatus(w http.ResponseWriter, r *http.Request, fsys fs.FS, name str
 	}
 }
 
+// seoLiveSnapshot resolves the restaurant of the request and builds the
+// snapshot the live index caches. Coordination id: seo_live_index_v1
+func (s *Server) seoLiveSnapshot(r *http.Request) (*seoLiveSnapshot, error) {
+	restaurantID, ok := s.resolveRestaurantID(r)
+	if !ok {
+		return nil, fmt.Errorf("no restaurant for the public index")
+	}
+	return s.seoLiveSnapshotFor(r.Context(), restaurantID)
+}
+
+// giftSEOStateFor adapts giftSEOLoad to the live index.
+func (s *Server) giftSEOStateFor(ctx context.Context, r *http.Request) giftSEOState {
+	return s.giftSEOLoad(ctx, r)
+}
+
 func (s *Server) publicSPAHandler() http.Handler {
 	s.spaOnce.Do(func() {
 		fallback := SPAHandler(s.cfg.StaticDir)
 		withMarkdown := newPublicMarkdownHandler(s.cfg.StaticDir, fallback, s.loadEditorialRiceMenus)
 		// Coordination id: gift_cards_seo_routes_v1
-		s.spaHandler = trailingSlashRedirect(s.giftSEOHandler(s.cfg.StaticDir, newEditorialRiceSSR(s.cfg.StaticDir, withMarkdown, s.loadEditorialRiceMenus)))
+		withGift := s.giftSEOHandler(s.cfg.StaticDir, newEditorialRiceSSR(s.cfg.StaticDir, withMarkdown, s.loadEditorialRiceMenus))
+		// Coordination id: seo_live_index_v1 - the live index sits outside
+		// giftSEOHandler so it answers /sitemap.xml before the baked one, and
+		// decides the status code of /platos/ and /vinos/ from the registry
+		// instead of from the image.
+		live := newSeoLiveIndex(s.cfg.StaticDir, withGift, s.seoLiveSnapshot, s.loadEditorialRiceMenus, s.giftSEOStateFor)
+		s.seoLiveIndex.Store(live)
+		s.spaHandler = trailingSlashRedirect(live)
 	})
 	return s.spaHandler
 }
