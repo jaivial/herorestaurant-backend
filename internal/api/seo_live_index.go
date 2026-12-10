@@ -206,17 +206,21 @@ func (h *seoLiveIndex) serveSitemap(w http.ResponseWriter, r *http.Request) {
 // the same path more than once with a different date; the newest date wins.
 func (h *seoLiveIndex) liveEntries(r *http.Request, snapshot *seoLiveSnapshot) string {
 	lastmods := map[string]string{}
+	// served marks the URLs that exist because a handler answers them, not
+	// because an HTML file is in the image (the gift card pages).
+	served := map[string]bool{}
 	order := make([]string, 0, len(snapshot.items)+len(snapshot.unavailable)+4)
-	add := func(path, lastmod string) {
+	add := func(path, lastmod string, handlerServes bool) {
 		if _, seen := lastmods[path]; !seen {
 			order = append(order, path)
 		}
 		if lastmod > lastmods[path] {
 			lastmods[path] = lastmod
 		}
+		served[path] = served[path] || handlerServes
 	}
 	for _, route := range append(append([]seoItemRoute{}, snapshot.items...), snapshot.unavailable...) {
-		add(route.Path, seoLiveLastmod(route))
+		add(route.Path, seoLiveLastmod(route), false)
 	}
 	if h.loadGift != nil {
 		st := h.loadGift(r.Context(), r)
@@ -227,18 +231,18 @@ func (h *seoLiveIndex) liveEntries(r *http.Request, snapshot *seoLiveSnapshot) s
 					latest = lm
 				}
 			}
-			add("/tarjetas-regalo", latest)
+			add("/tarjetas-regalo", latest, true)
 			for _, p := range st.products {
 				if p.SEO.Noindex {
 					continue
 				}
-				add("/tarjetas-regalo/"+p.Slug, st.updated[p.ID])
+				add("/tarjetas-regalo/"+p.Slug, st.updated[p.ID], true)
 			}
 		}
 	}
 	var b strings.Builder
 	for _, path := range order {
-		if !h.hasPage(path) {
+		if !served[path] && !h.hasPage(path) {
 			continue
 		}
 		// The gift card pages exist only in Spanish: no hreflang alternate is
