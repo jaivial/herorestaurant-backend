@@ -248,26 +248,35 @@ func (h *seoLiveIndex) liveEntries(r *http.Request, snapshot *seoLiveSnapshot) s
 		// The gift card pages exist only in Spanish: no hreflang alternate is
 		// declared for them. Coordination id: gift_cards_seo_routes_v1
 		spanishOnly := strings.HasPrefix(path, "/tarjetas-regalo")
-		h.sitemapEntry(&b, path, lastmods[path], !spanishOnly && h.hasPage("/en"+path))
+		english := !spanishOnly && h.hasPage("/en"+path)
+		h.sitemapEntry(&b, path, path, lastmods[path], english)
+		if english {
+			// The English page gets its own <url> too: listing it only as an
+			// hreflang alternate of the Spanish entry left /en/platos/ and
+			// /en/vinos/ out of the live sitemap even though they answer 200.
+			h.sitemapEntry(&b, "/en"+path, path, lastmods[path], true)
+		}
 	}
 	return b.String()
 }
 
-// sitemapEntry writes one complete <url> block. It always declares the Spanish
-// URL, and x-default always points at it, so no entry advertises an alternate
-// that does not exist.
-func (h *seoLiveIndex) sitemapEntry(b *strings.Builder, path, lastmod string, english bool) {
-	loc := html.EscapeString(seoLiveIndexOrigin + path)
+// sitemapEntry writes one complete <url> block for locPath. spanishPath is
+// the Spanish version of the page: both language entries declare the same
+// reciprocal es/en alternates and x-default always points at the Spanish URL,
+// so no entry advertises an alternate that does not exist.
+func (h *seoLiveIndex) sitemapEntry(b *strings.Builder, locPath, spanishPath, lastmod string, english bool) {
+	loc := html.EscapeString(seoLiveIndexOrigin + locPath)
+	es := html.EscapeString(seoLiveIndexOrigin + spanishPath)
 	lm := ""
 	if len(lastmod) == 10 {
 		lm = "<lastmod>" + lastmod + "</lastmod>"
 	}
-	fmt.Fprintf(b, "  <url><loc>%s</loc>%s<xhtml:link rel=\"alternate\" hreflang=\"es\" href=\"%s\"/>", loc, lm, loc)
+	fmt.Fprintf(b, "  <url><loc>%s</loc>%s<xhtml:link rel=\"alternate\" hreflang=\"es\" href=\"%s\"/>", loc, lm, es)
 	if english {
-		en := html.EscapeString(seoLiveIndexOrigin + "/en" + path)
-		fmt.Fprintf(b, "<xhtml:link rel=\"alternate\" hreflang=\"en\" href=\"%s\"/><xhtml:link rel=\"alternate\" hreflang=\"x-default\" href=\"%s\"/>", en, loc)
+		en := html.EscapeString(seoLiveIndexOrigin + "/en" + spanishPath)
+		fmt.Fprintf(b, "<xhtml:link rel=\"alternate\" hreflang=\"en\" href=\"%s\"/><xhtml:link rel=\"alternate\" hreflang=\"x-default\" href=\"%s\"/>", en, es)
 	} else {
-		fmt.Fprintf(b, "<xhtml:link rel=\"alternate\" hreflang=\"x-default\" href=\"%s\"/>", loc)
+		fmt.Fprintf(b, "<xhtml:link rel=\"alternate\" hreflang=\"x-default\" href=\"%s\"/>", es)
 	}
 	b.WriteString("</url>\n")
 }
