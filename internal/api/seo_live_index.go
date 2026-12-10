@@ -200,30 +200,23 @@ func (h *seoLiveIndex) serveSitemap(w http.ResponseWriter, r *http.Request) {
 // is only listed when its prerendered HTML is in the image: a page created
 // after the build answers 404 until the next build, and a sitemap must never
 // advertise a URL that does not answer 200.
+//
+// One URL is listed once. The same dish in three menus is three live sources
+// that the registry maps to one row (one page), so the routes list can carry
+// the same path more than once with a different date; the newest date wins.
 func (h *seoLiveIndex) liveEntries(r *http.Request, snapshot *seoLiveSnapshot) string {
-	var b strings.Builder
-	entry := func(path, lastmod string, english bool) {
-		loc := html.EscapeString(seoLiveIndexOrigin + path)
-		lm := ""
-		if len(lastmod) == 10 {
-			lm = "<lastmod>" + lastmod + "</lastmod>"
+	lastmods := map[string]string{}
+	order := make([]string, 0, len(snapshot.items)+len(snapshot.unavailable)+4)
+	add := func(path, lastmod string) {
+		if _, seen := lastmods[path]; !seen {
+			order = append(order, path)
 		}
-		fmt.Fprintf(&b, "  <url><loc>%s</loc>%s<xhtml:link rel=\"alternate\" hreflang=\"es\" href=\"%s\"/>", loc, lm, loc)
-		if english {
-			en := html.EscapeString(seoLiveIndexOrigin + "/en" + path)
-			fmt.Fprintf(&b, "<xhtml:link rel=\"alternate\" hreflang=\"en\" href=\"%s\"/><xhtml:link rel=\"alternate\" hreflang=\"x-default\" href=\"%s\"/>", en, loc)
-		} else {
-			// Spanish only: x-default points at the Spanish URL, so the entry
-			// never declares an alternate that does not exist.
-			fmt.Fprintf(&b, "<xhtml:link rel=\"alternate\" hreflang=\"x-default\" href=\"%s\"/>", loc)
+		if lastmod > lastmods[path] {
+			lastmods[path] = lastmod
 		}
-		b.WriteString("</url>\n")
 	}
 	for _, route := range append(append([]seoItemRoute{}, snapshot.items...), snapshot.unavailable...) {
-		if !h.hasPage(route.Path) {
-			continue
-		}
-		entry(route.Path, seoLiveLastmod(route), h.hasPage("/en"+route.Path))
+		add(route.Path, seoLiveLastmod(route))
 	}
 	if h.loadGift != nil {
 		st := h.loadGift(r.Context(), r)
@@ -234,16 +227,45 @@ func (h *seoLiveIndex) liveEntries(r *http.Request, snapshot *seoLiveSnapshot) s
 					latest = lm
 				}
 			}
-			entry("/tarjetas-regalo", latest, false)
+			add("/tarjetas-regalo", latest)
 			for _, p := range st.products {
 				if p.SEO.Noindex {
 					continue
 				}
-				entry("/tarjetas-regalo/"+p.Slug, st.updated[p.ID], false)
+				add("/tarjetas-regalo/"+p.Slug, st.updated[p.ID])
 			}
 		}
 	}
+	var b strings.Builder
+	for _, path := range order {
+		if !h.hasPage(path) {
+			continue
+		}
+		// The gift card pages exist only in Spanish: no hreflang alternate is
+		// declared for them. Coordination id: gift_cards_seo_routes_v1
+		spanishOnly := strings.HasPrefix(path, "/tarjetas-regalo")
+		h.sitemapEntry(&b, path, lastmods[path], !spanishOnly && h.hasPage("/en"+path))
+	}
 	return b.String()
+}
+
+// sitemapEntry writes one complete <url> block. It always declares the Spanish
+// URL, and x-default always points at it, so no entry advertises an alternate
+// that does not exist.
+func (h *seoLiveIndex) sitemapEntry(b *strings.Builder, path, lastmod string, english bool) {
+	loc := html.EscapeString(seoLiveIndexOrigin + path)
+	lm := ""
+	if len(lastmod) == 10 {
+		lm = "<lastmod>" + lastmod + "</lastmod>"
+	}
+	fmt.Fprintf(b, "  <url><loc>%s</loc>%s<xhtml:link rel=\"alternate\" hreflang=\"es\" href=\"%s\"/>", loc, lm, loc)
+	if english {
+		en := html.EscapeString(seoLiveIndexOrigin + "/en" + path)
+		fmt.Fprintf(b, "<xhtml:link rel=\"alternate\" hreflang=\"en\" href=\"%s\"/><xhtml:link rel=\"alternate\" hreflang=\"x-default\" href=\"%s\"/>", en, loc)
+	} else {
+		fmt.Fprintf(b, "<xhtml:link rel=\"alternate\" hreflang=\"x-default\" href=\"%s\"/>", loc)
+	}
+	b.WriteString("</url>\n")
 }
 
 // hasPage reports whether the prerendered HTML of a public path is in the
