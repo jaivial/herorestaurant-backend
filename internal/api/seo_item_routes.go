@@ -1068,6 +1068,33 @@ func (s *Server) seoInactiveItemRoutes(ctx context.Context, restaurantID int) (u
 	redirects = map[string]string{}
 	gone = []string{}
 	firstSnapshots := []seoItemSource{}
+	// Coordination id: seo_item_one_page_per_name_v1 - two published routes
+	// with the same name key are the same dish or wine in two menus: one page,
+	// the oldest URL, and the newer one 301s to it. Without this both pages
+	// stay indexable with the same <h1>, the same description and a
+	// self-referencing canonical, and Search Console reports "Duplicada: Google
+	// ha elegido una versión canónica diferente a la del usuario" on the
+	// newer one. Rows come ordered by id, so the first published route of a
+	// name wins. A slug written by hand in the backoffice (slug_locked) keeps
+	// its URL against a rename, not against being a duplicate of another page.
+	slugByID := make(map[int64]string, len(rows))
+	primaryByName := make(map[string]int64, len(rows))
+	for _, row := range rows {
+		slugByID[row.id] = row.slug
+		if !row.active || seoPlaceholderSlugs[row.slug] {
+			continue
+		}
+		nameKey := seoRowNameKey(row)
+		if seoPlaceholderSlugs[nameKey] {
+			continue
+		}
+		key := seoSlugKey(row.entityType, nameKey)
+		if first, taken := primaryByName[key]; taken {
+			redirects[seoItemPath(row.entityType, row.slug)] = seoItemPath(row.entityType, slugByID[first])
+			continue
+		}
+		primaryByName[key] = row.id
+	}
 	for _, row := range rows {
 		if row.active {
 			continue
@@ -1107,7 +1134,13 @@ func (s *Server) seoInactiveItemRoutes(ctx context.Context, restaurantID int) (u
 				redirects[path] = target
 				continue
 			}
-			source = seoSourceFromRow(row)
+			// Coordination id: seo_item_no_snapshot_gone_v1 - the dish or the
+			// wine is gone and the route never published a snapshot, so the
+			// page has no content at all: seoSourceFromRow would invent a name
+			// out of the slug ("Cazuelita de gnoch") and serve an indexable
+			// 200 that is a soft 404 by construction. Answer 410 instead.
+			gone = append(gone, path)
+			continue
 		}
 		if row.entityType == seoItemTypeWine && source.menuPath == "" {
 			source.menuPath = "/vinos"
@@ -1136,6 +1169,29 @@ func (s *Server) seoInactiveItemRoutes(ctx context.Context, restaurantID int) (u
 	return unavailable, redirects, gone, nil
 }
 
+// seoPublishedItemRoutes drops the routes that are not pages any more: the
+// ones that 301 (a duplicate of an older page with the same name, a repaired
+// slug, a placeholder) and the ones that answer 410. Coordination id:
+// seo_item_one_page_per_name_v1 - the prerender builds the sitemap out of this
+// list, and a URL cannot be in the sitemap and redirect at the same time.
+func seoPublishedItemRoutes(routes []seoItemRoute, redirects map[string]string, gone []string) []seoItemRoute {
+	isGone := make(map[string]bool, len(gone))
+	for _, path := range gone {
+		isGone[path] = true
+	}
+	out := make([]seoItemRoute, 0, len(routes))
+	for _, route := range routes {
+		if isGone[route.Path] {
+			continue
+		}
+		if _, redirected := redirects[route.Path]; redirected {
+			continue
+		}
+		out = append(out, route)
+	}
+	return out
+}
+
 // handlePublicSeoItemRoutes serves the routes the frontend prerenders.
 func (s *Server) handlePublicSeoItemRoutes(w http.ResponseWriter, r *http.Request) {
 	restaurantID, ok := restaurantIDFromContext(r.Context())
@@ -1155,8 +1211,14 @@ func (s *Server) handlePublicSeoItemRoutes(w http.ResponseWriter, r *http.Reques
 		httpx.WriteJSON(w, http.StatusInternalServerError, map[string]any{"success": false, "message": "Error reading item routes"})
 		return
 	}
-	log.Printf("[seo_item_persistent_pages_v1] restaurant=%d active=%d unavailable=%d redirects=%d gone=%d", restaurantID, len(routes), len(unavailable), len(redirects), len(gone))
-	httpx.WriteJSON(w, http.StatusOK, map[string]any{"success": true, "items": routes, "unavailable": unavailable, "redirects": redirects, "gone": gone})
+	// Coordination id: seo_item_one_page_per_name_v1 / seo_item_no_snapshot_gone_v1
+	// - a route that redirects or is gone is not a page. It must not reach the
+	// prerender, or the next build would bake it into sitemap.xml as a URL
+	// that answers 301 or 410 and generate an HTML file for it.
+	items := seoPublishedItemRoutes(routes, redirects, gone)
+	itemsUnavailable := seoPublishedItemRoutes(unavailable, redirects, gone)
+	log.Printf("[seo_item_persistent_pages_v1] restaurant=%d active=%d unavailable=%d redirects=%d gone=%d", restaurantID, len(items), len(itemsUnavailable), len(redirects), len(gone))
+	httpx.WriteJSON(w, http.StatusOK, map[string]any{"success": true, "items": items, "unavailable": itemsUnavailable, "redirects": redirects, "gone": gone})
 }
 
 // handleBOSeoItemRoutesList lists every route, including the inactive ones.
