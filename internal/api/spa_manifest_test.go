@@ -26,3 +26,33 @@ func TestSPAHandlerServesWebManifestMIME(t *testing.T) {
 		t.Fatal("manifest content changed")
 	}
 }
+
+// On the canonical host the SPA chain answers these URLs, so the composition
+// must reach the final URL in a single 301: /en/index.php used to go to /en/
+// and then to /en, and /menu/<id>/ to /menu/<id> and then to the slug.
+func TestTrailingSlashAndSPAResolveRedirectChainsInOneHop(t *testing.T) {
+	dir := t.TempDir()
+	manifest := []byte(`{"redirects":{"/index.php":"/"},"menuPaths":{"3":"/menu/menu-tres","41":"/menu/menu-del-dia","52":"/menu/menu-cincuenta-y-dos","99004":"/menu/menu-grande"}}`)
+	if err := os.WriteFile(filepath.Join(dir, "seo-routes.json"), manifest, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	handler := trailingSlashRedirect(readSEORoutesManifest(os.DirFS(dir)), SPAHandler(dir))
+	for _, test := range []struct{ path, wantLocation string }{
+		{"/en/index.php", "/en"},
+		{"/en/index.php?utm_source=seo", "/en?utm_source=seo"},
+		{"/index.php", "/"},
+		{"/menu/3/", "/menu/menu-tres"},
+		{"/menu/41/?utm_source=seo", "/menu/menu-del-dia?utm_source=seo"},
+		{"/en/menu/52/", "/en/menu/menu-cincuenta-y-dos"},
+		{"/menu/99004/", "/menu/menu-grande"},
+		{"/menu/999/", "/menu/999"},
+		{"/contacto/", "/contacto"},
+		{"/en/", "/en"},
+	} {
+		rec := httptest.NewRecorder()
+		handler.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, test.path, nil))
+		if rec.Code != http.StatusMovedPermanently || rec.Header().Get("Location") != test.wantLocation {
+			t.Errorf("%s: status=%d location=%q, want 301 %q", test.path, rec.Code, rec.Header().Get("Location"), test.wantLocation)
+		}
+	}
+}
