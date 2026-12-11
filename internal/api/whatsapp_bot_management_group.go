@@ -337,10 +337,14 @@ func (s *Server) botForwardToManagement(ctx context.Context, restaurantID int, m
 		return true
 	}
 	groupSent := false
-	if jid := s.botManagementGroupJID(ctx, restaurantID, tenant); jid != "" {
-		groupText := s.botManagementGroupText(ctx, restaurantID, msg, reason, detail)
-		if err := gw.SendText(ctx, jid, groupText); err != nil {
-			botCheckpoint("wa_bot_management_group_v1", "restaurant_id=%d group_send_failed err=%v", restaurantID, err)
+	// Retry the group lookup + send once: a transient Evolution failure must
+	// not lose the only notice the management team gets about this customer.
+	for attempt := 1; attempt <= 2 && !groupSent; attempt++ {
+		jid := s.botManagementGroupJID(ctx, restaurantID, tenant)
+		if jid == "" {
+			botCheckpoint("wa_bot_management_group_v1", "restaurant_id=%d sender=%s reason=%s group_unavailable attempt=%d", restaurantID, msg.Sender, reason, attempt)
+		} else if err := gw.SendText(ctx, jid, s.botManagementGroupText(ctx, restaurantID, msg, reason, detail)); err != nil {
+			botCheckpoint("wa_bot_management_group_v1", "restaurant_id=%d sender=%s reason=%s group_send_failed attempt=%d err=%v", restaurantID, msg.Sender, reason, attempt, err)
 		} else {
 			groupSent = true
 			// The customer's own contact card, so the team can call or save
@@ -353,12 +357,27 @@ func (s *Server) botForwardToManagement(ctx context.Context, restaurantID int, m
 				botCheckpoint("wa_bot_management_group_v1", "restaurant_id=%d customer_card_failed err=%v", restaurantID, err)
 			}
 		}
+		if !groupSent && attempt == 1 {
+			select {
+			case <-ctx.Done():
+			case <-time.After(time.Second):
+			}
+		}
+	}
+	if !groupSent {
+		// Recorded below with group_sent=false: it does not dedup later
+		// messages, so the customer's next message re-forwards the request
+		// instead of being suppressed as a duplicate of a notice that
+		// never arrived.
+		botCheckpoint("wa_bot_management_group_v1", "restaurant_id=%d sender=%s reason=%s group_send_failed pending=true", restaurantID, msg.Sender, reason)
 	}
 	summary := strings.TrimSpace(msg.Text)
 	if d := strings.TrimSpace(detail); d != "" {
 		summary = d + ": " + summary
 	}
-	_ = s.botConversation.AddManagementRequest(ctx, restaurantID, msg.Sender, reason, summary, groupSent)
+	if err := s.botConversation.AddManagementRequest(ctx, restaurantID, msg.Sender, reason, summary, groupSent); err != nil {
+		botCheckpoint("wa_bot_management_group_v1", "restaurant_id=%d sender=%s reason=%s record_failed group_sent=%t err=%v", restaurantID, msg.Sender, reason, groupSent, err)
+	}
 	text := ""
 	if !groupSent && botPolicyReasons[reason] {
 		// Policy referral without the group: the reason text and, only if

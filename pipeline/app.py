@@ -643,9 +643,19 @@ class BotPipeline(dspy.Module):
         # sticky_handoff: the topic already belongs to a human.
         path.append("sticky_handoff")
         if handoff_topic:
-            # A classifier that did not answer same_topic keeps the topic
-            # with the human (wa_bot_laya_heads_v1), as when Jev is down.
-            same = float(jev.get("same_topic", 1.0))
+            # wa_bot_management_group_v1: the Laya heads do not answer the
+            # dynamic same_topic question. Defaulting it to 1.0 suppressed
+            # EVERY later message for 7 days as a duplicate - including a
+            # brand-new request the next day - without notifying the
+            # management group. Without evidence, only a still-fresh
+            # handoff (customer insisting right after the forward, 2 h,
+            # mirroring the Go guard) counts as the same topic.
+            if "same_topic" in jev:
+                same = float(jev["same_topic"])
+            else:
+                updated_ms = float(handoff.get("updated_at_ms") or 0)
+                fresh = updated_ms > 0 and (time.time() * 1000 - updated_ms) <= 2 * 3600 * 1000
+                same = 1.0 if fresh else 0.0
             closing = intent in ("acknowledgement", "farewell", "greeting") and same < 0.8
             if same >= SAME_TOPIC_MIN and not closing:
                 if forwarded:

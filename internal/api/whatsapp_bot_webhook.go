@@ -636,13 +636,33 @@ func (s *Server) botProcessMessage(ctx context.Context, restaurantID int, msg bo
 		// agent turn runs normally.
 		if msg.DuplicateRequest || (decision.Action == "handoff_human" && decision.HandoffReason == "repeat") {
 			derive := decision.Confidence >= botRepeatHandoffMinConfidence
-			if !derive {
-				msg.DuplicateRequest = false
-				decision.Action = ""
-				decision.HandoffReason = ""
+			// Coordination id: wa_bot_management_group_v1 - confidence alone
+			// is not evidence of a repeat: the Laya heads never answer
+			// same_topic/same_request and the pipeline defaulted them to
+			// "same", suppressing brand-new requests for 7 days without
+			// ever notifying the management group. Only a verdict with
+			// same_topic/same_request evidence, or a still-fresh handoff,
+			// may suppress the group message; anything else is a new query
+			// and the stale handoff is cleared.
+			trusted := true
+			if derive {
+				handoff, _ := s.botConversation.GetHandoff(ctx, restaurantID, msg.Sender)
+				trusted = botRepeatVerdictTrusted(decision, handoff, time.Now())
 			}
-			botCheckpointCtx(ctx, "wa_bot_dup_decision_v1", "derive=%t confidence=%.2f threshold=%.2f node=%s intent=%s",
-				derive, decision.Confidence, botRepeatHandoffMinConfidence, decision.Node, decision.Intent)
+			if !derive || !trusted {
+				msg.DuplicateRequest = false
+				decision.DuplicateRequest = false
+				if decision.Action == "handoff_human" && decision.HandoffReason == "repeat" {
+					decision.Action = ""
+					decision.HandoffReason = ""
+				}
+				if derive && !trusted && s.botActiveHandoffReason(ctx, restaurantID, msg.Sender) != botReasonEvent {
+					_ = s.botConversation.ClearHandoff(ctx, restaurantID, msg.Sender)
+					botCheckpoint("wa_bot_management_group_v1", "restaurant_id=%d sender=%s stale_repeat_cleared=true", restaurantID, msg.Sender)
+				}
+			}
+			botCheckpointCtx(ctx, "wa_bot_dup_decision_v1", "derive=%t trusted=%t confidence=%.2f threshold=%.2f node=%s intent=%s",
+				derive && trusted, trusted, decision.Confidence, botRepeatHandoffMinConfidence, decision.Node, decision.Intent)
 		}
 		// The pipeline may not clear an open event loop: only botEventExit does
 		// (wa_bot_event_menu_sticky_v1).
