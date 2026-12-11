@@ -128,6 +128,18 @@ func (s *Server) botPipelineFacts(ctx context.Context, restaurantID int, msg bot
 		}
 	}
 	normalized := normalizeBotIntentText(msg.Text)
+	handoff := s.botPipelineHandoffFact(ctx, restaurantID, msg.Sender)
+	forwarded := s.botPipelineForwardedFact(ctx, restaurantID, msg.Sender)
+	// Coordination id: wa_bot_dup_history_v1 - when a topic is open or a
+	// request was already forwarded, feed the pipeline the real Evolution
+	// conversation (including manual staff replies) so same_topic /
+	// same_request are judged on evidence, not on the bot transcript alone.
+	var conversationHistory []string
+	if handoff != nil || len(forwarded) > 0 {
+		if history, ok := s.botFetchConversationHistory(ctx, restaurantID, msg.Sender, msg.MessageID); ok {
+			conversationHistory = botDupHistoryLines(history, msg.MessageID, time.Now())
+		}
+	}
 	return map[string]any{
 		"same_day_intent":       s.botSameDayIntentApplies(ctx, restaurantID, msg) != "",
 		"regex_extras_mutation": botExtrasMutationIntent(msg.Text, extraNames),
@@ -137,8 +149,9 @@ func (s *Server) botPipelineFacts(ctx context.Context, restaurantID int, msg bot
 		"regex_intent":          botBookingIntentFromText(msg.Text),
 		"bookings":              s.botPipelineBookingFacts(ctx, restaurantID, msg.Sender),
 		"special_dates":         s.botPipelineSpecialDateFacts(ctx, restaurantID),
-		"handoff":               s.botPipelineHandoffFact(ctx, restaurantID, msg.Sender),
-		"forwarded_requests":    s.botPipelineForwardedFact(ctx, restaurantID, msg.Sender),
+		"handoff":               handoff,
+		"forwarded_requests":    forwarded,
+		"conversation_history":  conversationHistory,
 	}
 }
 
