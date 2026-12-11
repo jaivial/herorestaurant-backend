@@ -246,10 +246,10 @@ func giftProductLD(origin string, p *giftcards.Product) map[string]any {
 	ld := map[string]any{
 		"@context": "https://schema.org", "@type": "Product", "name": name,
 		"description": firstNonEmpty(p.SEO.Description, p.Description), "url": url,
-		"brand": map[string]any{"@type": "Brand", "name": "Alquería Villa Carmen"},
 		"offers": map[string]any{"@type": "Offer", "price": fmt.Sprintf("%.2f", float64(p.PriceCents)/100),
 			"priceCurrency": firstNonEmpty(p.Currency, "EUR"), "availability": avail, "url": url},
 	}
+	withProductIdentity(ld, "", fmt.Sprintf("%s%d", seoProductCodeGiftCard, p.ID))
 	if img := firstNonEmpty(p.SEO.OGImageURL, p.ImageURL); img != "" {
 		ld["image"] = img
 	}
