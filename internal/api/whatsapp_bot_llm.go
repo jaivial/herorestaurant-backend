@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math/rand/v2"
 	"net/http"
 	"strings"
 	"time"
@@ -42,6 +43,105 @@ type botBlock struct {
 // stop_reason=max_tokens and nothing to show. The turn is not lost: the same
 // request is retried with a bigger budget.
 var errBotThinkingBudget = errors.New("bot thinking budget exhausted")
+
+// botProviderHTTPError is a non-2xx answer from an LLM provider transport
+// (Anthropic- or OpenAI-compatible). It carries the HTTP status so callers
+// can tell a transient overload (429/529/5xx) from a terminal 4xx without
+// parsing the error string. msg keeps the historical error text.
+// Coordination id: wa_bot_llm_retry_v1
+type botProviderHTTPError struct {
+	Status int
+	msg    string
+}
+
+func (e *botProviderHTTPError) Error() string { return e.msg }
+
+// errBotProviderTransientExhausted marks a transient provider failure that
+// already went through every retry in botCallWithTransientRetry. Callers
+// must NOT spend another model call on it (no grounded wrap-up against a
+// provider that just failed four times): the customer gets the canned
+// apology, the conversation cools down and management is notified.
+// Coordination id: wa_bot_llm_retry_v1
+var errBotProviderTransientExhausted = errors.New("bot provider transient failure after retries")
+
+type botProviderExhaustedError struct{ err error }
+
+func (e *botProviderExhaustedError) Error() string {
+	return errBotProviderTransientExhausted.Error() + ": " + e.err.Error()
+}
+
+func (e *botProviderExhaustedError) Unwrap() []error {
+	return []error{errBotProviderTransientExhausted, e.err}
+}
+
+// botProviderHTTPStatus extracts the provider HTTP status from an error.
+func botProviderHTTPStatus(err error) (int, bool) {
+	var he *botProviderHTTPError
+	if errors.As(err, &he) {
+		return he.Status, true
+	}
+	return 0, false
+}
+
+// botTransientProviderStatus reports whether a provider HTTP status is worth
+// retrying: rate limit, provider overload (529, MiniMax) or any 5xx. Other
+// 4xx (400/401/403/404...) will answer the same way on a retry.
+func botTransientProviderStatus(status int) bool {
+	return status == http.StatusTooManyRequests || status == 529 || status >= 500
+}
+
+// botProviderTransientExhausted reports whether err is a transient provider
+// failure whose retries are already spent.
+func botProviderTransientExhausted(err error) bool {
+	return errors.Is(err, errBotProviderTransientExhausted)
+}
+
+// botLLMRetryBackoffs is the wait before each transient retry (3 retries,
+// 4 attempts in total), plus up to 25% jitter. A var so tests can shrink it.
+// Prod 2026-12-11 17:01: MiniMax-M4 answered 529 overloaded three turns in
+// a row with no retry at all, and the customer was left without an answer
+// even though the provider was back two minutes later.
+// Coordination id: wa_bot_llm_retry_v1
+var botLLMRetryBackoffs = []time.Duration{2 * time.Second, 5 * time.Second, 12 * time.Second}
+
+// botCallWithTransientRetry runs call, retrying transient provider HTTP
+// failures (429/529/5xx) with the backoff above. It respects the turn
+// context: no retry starts when the remaining budget cannot cover the wait
+// plus a minimal attempt, and the wait itself aborts on cancellation. A
+// transient failure that cannot be retried any more is returned wrapped in
+// errBotProviderTransientExhausted; any other error passes through as-is.
+func botCallWithTransientRetry(ctx context.Context, restaurantID int, ref string, call func() (botLLMResponse, error)) (botLLMResponse, error) {
+	for attempt := 0; ; attempt++ {
+		resp, err := call()
+		if err == nil {
+			return resp, nil
+		}
+		status, ok := botProviderHTTPStatus(err)
+		if !ok || !botTransientProviderStatus(status) {
+			return resp, err
+		}
+		if attempt >= len(botLLMRetryBackoffs) {
+			botCheckpointCtx(ctx, "wa_bot_llm_retry_v1", "restaurant_id=%d model=%s status=%d decision=exhausted attempts=%d", restaurantID, ref, status, attempt+1)
+			return resp, &botProviderExhaustedError{err: err}
+		}
+		wait := botLLMRetryBackoffs[attempt]
+		wait += time.Duration(rand.Int64N(int64(wait)/4 + 1)) // up to +25% jitter
+		if deadline, hasDeadline := ctx.Deadline(); hasDeadline && time.Until(deadline) <= wait+2*time.Second {
+			// The turn budget cannot cover the wait plus another attempt:
+			// stop here instead of hanging the turn past its deadline.
+			botCheckpointCtx(ctx, "wa_bot_llm_retry_v1", "restaurant_id=%d model=%s status=%d decision=no_budget attempts=%d", restaurantID, ref, status, attempt+1)
+			return resp, &botProviderExhaustedError{err: err}
+		}
+		botCheckpointCtx(ctx, "wa_bot_llm_retry_v1", "restaurant_id=%d model=%s status=%d decision=retry retry=%d wait_ms=%d", restaurantID, ref, status, attempt+1, wait.Milliseconds())
+		timer := time.NewTimer(wait)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return resp, &botProviderExhaustedError{err: err}
+		case <-timer.C:
+		}
+	}
+}
 
 // botMessage is one conversation turn sent to the LLM.
 type botMessage struct {
@@ -173,7 +273,7 @@ func (s *Server) botAnthropicCall(ctx context.Context, baseURL, apiKey, model, s
 		return botLLMResponse{}, err
 	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return botLLMResponse{}, fmt.Errorf("minimax bot http %d: %s", resp.StatusCode, truncate(string(body), 300))
+		return botLLMResponse{}, &botProviderHTTPError{Status: resp.StatusCode, msg: fmt.Sprintf("minimax bot http %d: %s", resp.StatusCode, truncate(string(body), 300))}
 	}
 
 	var parsed botLLMResponse
@@ -215,13 +315,23 @@ func (s *Server) botLLMCallRouted(ctx context.Context, restaurantID int, routing
 		refs = append(refs, routing.FallbackModel)
 	}
 	var lastErr error
+	anyExhausted := false
 	for i, ref := range refs {
-		resp, err := s.botCallModelRef(ctx, restaurantID, ref, sessionID, system, messages, tools, 0)
-		if errors.Is(err, errBotThinkingBudget) {
-			budget := s.botThinkingRetryBudget()
-			botCheckpoint("wa_bot_thinking_budget_v1", "restaurant_id=%d model=%s retry_max_tokens=%d", restaurantID, ref, budget)
-			resp, err = s.botCallModelRef(ctx, restaurantID, ref, sessionID, system, messages, tools, budget)
-		}
+		// wa_bot_llm_retry_v1: transient provider failures (429/529/5xx) are
+		// retried on the same model with backoff before the fallback (when
+		// one is configured) is even considered. The thinking-budget retry
+		// keeps its bigger budget across those attempts.
+		maxTokensOverride := 0
+		resp, err := botCallWithTransientRetry(ctx, restaurantID, ref, func() (botLLMResponse, error) {
+			resp, err := s.botCallModelRef(ctx, restaurantID, ref, sessionID, system, messages, tools, maxTokensOverride)
+			if errors.Is(err, errBotThinkingBudget) && maxTokensOverride == 0 {
+				budget := s.botThinkingRetryBudget()
+				botCheckpoint("wa_bot_thinking_budget_v1", "restaurant_id=%d model=%s retry_max_tokens=%d", restaurantID, ref, budget)
+				maxTokensOverride = budget
+				resp, err = s.botCallModelRef(ctx, restaurantID, ref, sessionID, system, messages, tools, budget)
+			}
+			return resp, err
+		})
 		if err == nil {
 			provider, model := botSplitModelRef(ref)
 			s.recordAIUsage(ctx, restaurantID, aiFeatureWhatsAppBot, provider, model,
@@ -231,8 +341,15 @@ func (s *Server) botLLMCallRouted(ctx context.Context, restaurantID int, routing
 			}
 			return resp, ref, nil
 		}
-		botCheckpoint("wa_bot_llm_call_failed", "restaurant_id=%d model=%s err=%v", restaurantID, ref, err)
+		status, _ := botProviderHTTPStatus(err)
+		botCheckpoint("wa_bot_llm_call_failed", "restaurant_id=%d model=%s status=%d class=%s", restaurantID, ref, status, botErrClass(err))
+		anyExhausted = anyExhausted || botProviderTransientExhausted(err)
 		lastErr = err
+	}
+	if anyExhausted && !botProviderTransientExhausted(lastErr) {
+		// One provider already burned its retries and the other failed too:
+		// the turn still closes with the canned apology, not a wrap-up call.
+		lastErr = &botProviderExhaustedError{err: lastErr}
 	}
 	return botLLMResponse{}, "", lastErr
 }

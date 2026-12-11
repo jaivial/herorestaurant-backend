@@ -116,6 +116,7 @@ var botManagementReasonLabel = map[string]string{
 	"human_cannot":         "❓ Consulta que el asistente no puede resolver",
 	"human_repeat":         "🔁 El cliente insiste en un tema ya derivado",
 	"agent_contact":        "🙋 El cliente necesita que le atienda una persona",
+	"provider_failure":     "⚠️ Fallo técnico del asistente: petición pendiente",
 }
 
 // botOperationLabel turns the internal operation / intent code into plain
@@ -412,4 +413,55 @@ func (s *Server) botSendSameDayManagementCard(ctx context.Context, restaurantID 
 		return
 	}
 	botCheckpoint("wa_bot_same_day_card_v1", "restaurant_id=%d sender=%s card_sent=true", restaurantID, msg.Sender)
+}
+
+// botNotifyManagementProviderFailure tells the management group that a
+// customer request is still pending because the LLM provider failed
+// transiently and every retry was spent (wa_bot_llm_retry_v1).
+//
+// It deliberately does NOT reuse botForwardToManagement: that flow also
+// messages the customer (who already got the canned apology, written by an
+// LLM call against the same failing provider) and records a management
+// request, which would suppress the customer's next message as a duplicate
+// for days. Here only the group is told, nothing is recorded as a handoff,
+// and the customer's next message runs as a new turn after the cooldown.
+// One notice per conversation per botProviderNoticeWindow.
+func (s *Server) botNotifyManagementProviderFailure(ctx context.Context, restaurantID int, msg botWebhookMessage, tenant botTenantConfig) {
+	if msg.PrivilegedGroup || msg.IsGroup {
+		return // staff turns have no customer request to forward
+	}
+	key := botBurstKey(restaurantID, msg.Sender)
+	if !s.botBursts.claimProviderNotice(key) {
+		botCheckpoint("wa_bot_llm_retry_v1", "restaurant_id=%d sender=%s decision=management_notice_deduped", restaurantID, msg.Sender)
+		return
+	}
+	// The turn context may already be spent; the notice gets its own budget.
+	noticeCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 20*time.Second)
+	defer cancel()
+	gw, ok := s.botGatewayFor(noticeCtx, restaurantID)
+	jid := ""
+	if ok {
+		jid = s.botManagementGroupJID(noticeCtx, restaurantID, tenant)
+	}
+	if !ok || jid == "" {
+		s.botBursts.releaseProviderNotice(key)
+		botCheckpoint("wa_bot_llm_retry_v1", "restaurant_id=%d sender=%s decision=management_notice_unavailable", restaurantID, msg.Sender)
+		return
+	}
+	name := strings.TrimSpace(msg.PushName)
+	if name == "" || name == "Cliente" {
+		name = "Sin nombre en WhatsApp"
+	}
+	text := "🔔 *PETICIÓN PENDIENTE POR FALLO TÉCNICO*\n" +
+		botManagementReasonLabel["provider_failure"] + "\n" +
+		botGroupDivider + "\n\n" +
+		"👤 *Cliente*\n" + name + "\n📞 " + botFormatPhoneDisplay(msg.Sender) + "\n\n" +
+		"💬 *Lo que pide*\n“" + botClipRunes(strings.TrimSpace(msg.Text), 2000) + "”\n\n" +
+		"⚠️ El proveedor de IA ha fallado tras varios reintentos y al cliente se le ha enviado una disculpa automática. Su petición queda pendiente de atender; si vuelve a escribir, el asistente lo reintentará tras una breve espera."
+	if err := gw.SendText(noticeCtx, jid, text); err != nil {
+		s.botBursts.releaseProviderNotice(key)
+		botCheckpoint("wa_bot_llm_retry_v1", "restaurant_id=%d sender=%s decision=management_notice_failed", restaurantID, msg.Sender)
+		return
+	}
+	botCheckpoint("wa_bot_llm_retry_v1", "restaurant_id=%d sender=%s decision=management_notice_sent", restaurantID, msg.Sender)
 }
