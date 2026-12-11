@@ -898,6 +898,17 @@ func (s *Server) botProcessMessage(ctx context.Context, restaurantID int, msg bo
 		// tool ran; the customer gets the generic fallback.
 		botCheckpointCtx(ctx, "wa_bot_turn_end_v1", "restaurant_id=%d sender=%s message_id=%s reason=model_call_failed class=%s ms=%d",
 			restaurantID, msg.Sender, msg.MessageID, botErrClass(err), time.Since(turnStarted).Milliseconds())
+		if botProviderTransientExhausted(err) {
+			// wa_bot_llm_retry_v1 + wa_bot_llm_cooldown_v1: canned apology
+			// with no further model call, cooldown before the next turn of
+			// this conversation, and the pending request to management.
+			s.botMarkProviderCooldown(restaurantID, msg)
+			apologyCtx, cancelApology := context.WithTimeout(context.WithoutCancel(ctx), 20*time.Second)
+			s.botSendFallbackText(apologyCtx, restaurantID, msg.Sender, botProviderFailureText)
+			s.botNotifyManagementProviderFailure(apologyCtx, restaurantID, msg, tenant)
+			cancelApology()
+			return err
+		}
 		// Never ghost the customer: send a graceful fallback on any LLM failure.
 		s.botSendFallback(ctx, restaurantID, msg.Sender)
 		return err
@@ -948,6 +959,24 @@ func (s *Server) botProcessMessage(ctx context.Context, restaurantID int, msg bo
 		}
 	}
 	s.botEnsureSpecialDateLink(sendCtx, restaurantID, msg, decision, turn, replyText)
+	if result.ProviderExhausted {
+		// wa_bot_llm_retry_v1 + wa_bot_llm_cooldown_v1: tools ran but the
+		// provider then failed every retry; the customer already got the
+		// canned apology above (no wrap-up call). Cool this conversation
+		// down and tell management the request is still pending, unless a
+		// server notice already answered or send_contact already forwarded
+		// it to the group this turn (no duplicate notices).
+		s.botMarkProviderCooldown(restaurantID, msg)
+		forwarded := false
+		for _, name := range result.ToolCalls {
+			if name == "send_contact" {
+				forwarded = true
+			}
+		}
+		if !turn.noticeDelivered && !forwarded {
+			s.botNotifyManagementProviderFailure(sendCtx, restaurantID, msg, tenant)
+		}
+	}
 	botCheckpointCtx(ctx, "wa_bot_turn_reply_v1", "restaurant_id=%d sender=%s message_id=%s kind=%s chars=%d preview=%s",
 		restaurantID, msg.Sender, msg.MessageID, replyKind, len(replyText), botDiagPreview(replyText, 160))
 	endReason := "end_turn"
@@ -1008,11 +1037,16 @@ func botFinalAssistantText(msgs []botMessage) string {
 
 // botSendFallback delivers a generic apology when the agent produced no reply.
 func (s *Server) botSendFallback(ctx context.Context, restaurantID int, sender string) {
+	s.botSendFallbackText(ctx, restaurantID, sender, botFallbackReplyText)
+}
+
+// botSendFallbackText delivers a fixed apology text (never LLM-written).
+func (s *Server) botSendFallbackText(ctx context.Context, restaurantID int, sender, text string) {
 	gw, ok := s.botGatewayFor(ctx, restaurantID)
 	if !ok {
 		return
 	}
-	s.sendWhatsAppTextTracked(ctx, restaurantID, gw, sender, botFallbackReplyText, "agent_fallback")
+	s.sendWhatsAppTextTracked(ctx, restaurantID, gw, sender, text, "agent_fallback")
 }
 
 // botPrivilegedDeniedWrites lists the bot-owned destructive or special-booking

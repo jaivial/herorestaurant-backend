@@ -20,7 +20,21 @@ import (
 //      takes every message received meanwhile as ONE customer turn.
 // Each message is still recorded individually in the transcript.
 
-const botBurstWindow = 2500 * time.Millisecond
+// A var so tests can shrink the quiet window.
+var botBurstWindow = 2500 * time.Millisecond
+
+// botProviderCooldown is how long a conversation waits before its next turn
+// after a transient provider failure burned every retry
+// (wa_bot_llm_cooldown_v1). Prod 2026-12-11 17:01: the customer's next
+// message one second later hit the same 529 overload and also died. The
+// queued messages are not lost: the worker simply starts the next turn
+// after the cooldown. A var so tests can shrink it.
+var botProviderCooldown = 45 * time.Second
+
+// botProviderNoticeWindow deduplicates the management notice of a provider
+// failure per conversation: one notice per window, however many turns the
+// outage eats (wa_bot_llm_retry_v1).
+const botProviderNoticeWindow = 15 * time.Minute
 
 type botBurstQueue struct {
 	pending []botWebhookMessage
@@ -31,10 +45,83 @@ type botBurstQueue struct {
 type botBurstCoalescer struct {
 	mu     sync.Mutex
 	queues map[string]*botBurstQueue
+	// cooldownUntil and providerNoticeAt live OUTSIDE the queues on
+	// purpose: a queue is deleted when its worker drains, but the cooldown
+	// must survive that (the next message may arrive one second later and
+	// start a fresh worker). In-memory only: the backend is a single
+	// process, and a restart simply forgets pending cooldowns/notices.
+	// Coordination id: wa_bot_llm_cooldown_v1
+	cooldownUntil    map[string]time.Time
+	providerNoticeAt map[string]time.Time
 }
 
 func newBotBurstCoalescer() *botBurstCoalescer {
-	return &botBurstCoalescer{queues: map[string]*botBurstQueue{}}
+	return &botBurstCoalescer{
+		queues:           map[string]*botBurstQueue{},
+		cooldownUntil:    map[string]time.Time{},
+		providerNoticeAt: map[string]time.Time{},
+	}
+}
+
+// markCooldown makes the conversation wait d before its next turn starts.
+// Other conversations are unaffected; queued messages are kept.
+func (c *botBurstCoalescer) markCooldown(key string, d time.Duration) {
+	if c == nil || d <= 0 {
+		return
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.cooldownUntil == nil {
+		c.cooldownUntil = map[string]time.Time{}
+	}
+	now := time.Now()
+	for k, until := range c.cooldownUntil { // opportunistic sweep, bounds the map
+		if !until.After(now) {
+			delete(c.cooldownUntil, k)
+		}
+	}
+	c.cooldownUntil[key] = now.Add(d)
+}
+
+// claimProviderNotice reports whether the management notice for this
+// conversation may be sent now, recording the claim. releaseProviderNotice
+// undoes a claim whose send failed so a later turn can notify again.
+func (c *botBurstCoalescer) claimProviderNotice(key string) bool {
+	if c == nil {
+		return true
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.providerNoticeAt == nil {
+		c.providerNoticeAt = map[string]time.Time{}
+	}
+	now := time.Now()
+	for k, at := range c.providerNoticeAt {
+		if now.Sub(at) >= botProviderNoticeWindow {
+			delete(c.providerNoticeAt, k)
+		}
+	}
+	if _, seen := c.providerNoticeAt[key]; seen {
+		return false
+	}
+	c.providerNoticeAt[key] = now
+	return true
+}
+
+func (c *botBurstCoalescer) releaseProviderNotice(key string) {
+	if c == nil {
+		return
+	}
+	c.mu.Lock()
+	delete(c.providerNoticeAt, key)
+	c.mu.Unlock()
+}
+
+// botMarkProviderCooldown arms the per-conversation cooldown after a
+// transient provider failure exhausted its retries.
+func (s *Server) botMarkProviderCooldown(restaurantID int, msg botWebhookMessage) {
+	s.botBursts.markCooldown(botBurstKey(restaurantID, msg.Sender), botProviderCooldown)
+	botCheckpoint("wa_bot_llm_cooldown_v1", "restaurant_id=%d sender=%s cooldown_s=%d", restaurantID, msg.Sender, int(botProviderCooldown.Seconds()))
 }
 
 // enqueue adds a message; it returns true when the caller must start the
@@ -81,6 +168,16 @@ func (c *botBurstCoalescer) take(key string) []botWebhookMessage {
 			return nil
 		}
 		wait := botBurstWindow - time.Since(q.last)
+		// wa_bot_llm_cooldown_v1: after a provider failure the next turn of
+		// THIS conversation waits out the cooldown; the burst (and every
+		// message arriving meanwhile) is kept, not dropped.
+		if until, cooling := c.cooldownUntil[key]; cooling {
+			if rem := time.Until(until); rem > wait {
+				wait = rem
+			} else if rem <= 0 {
+				delete(c.cooldownUntil, key)
+			}
+		}
 		if wait <= 0 {
 			burst := q.pending
 			q.pending = nil

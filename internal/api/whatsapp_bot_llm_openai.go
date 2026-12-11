@@ -106,7 +106,7 @@ func (s *Server) botOpenAICall(ctx context.Context, p botAIProvider, apiKey, mod
 	defer resp.Body.Close()
 	data, _ := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return botLLMResponse{}, fmt.Errorf("%s http %d: %s", p.ID, resp.StatusCode, truncate(string(data), 300))
+		return botLLMResponse{}, &botProviderHTTPError{Status: resp.StatusCode, msg: fmt.Sprintf("%s http %d: %s", p.ID, resp.StatusCode, truncate(string(data), 300))}
 	}
 	var parsed struct {
 		Choices []struct {
