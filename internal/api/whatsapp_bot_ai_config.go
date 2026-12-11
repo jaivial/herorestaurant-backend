@@ -15,18 +15,18 @@ import (
 
 // Coordination id: wa_bot_ai_providers_v1
 //
-// The WhatsApp bot runs MiniMax-M3.1-Flash only. Provider API keys (minimax,
-// jev) are stored in restaurant_ai_provider_keys encrypted with VAULT_KEY and
-// bound to restaurant+provider, so a ciphertext cannot be replayed on another
-// tenant.
+// The WhatsApp bot runs MiniMax models. Provider API keys (minimax, jev) are
+// stored in restaurant_ai_provider_keys encrypted with VAULT_KEY and bound to
+// restaurant+provider, so a ciphertext cannot be replayed on another tenant.
 
 const (
 	botProviderMiniMax = "minimax"
 	botProviderJev     = "jev"
 
-	// MiniMax M3.1 Flash is the single model: primary and fallback are the same
-	// model, so the router gets no second reference and never retries against a
-	// different model. The global MINIMAX_API_KEY covers every tenant.
+	// MiniMax M3.1 Flash stays the default primary model and there is no
+	// default fallback. MiniMax-M4 is selectable per restaurant (primary or
+	// fallback) once the provider makes it available; nothing switches to it
+	// automatically. The global MINIMAX_API_KEY covers every tenant.
 	botDefaultPrimaryModel  = "minimax/MiniMax-M3.1-Flash"
 	botDefaultFallbackModel = ""
 )
@@ -41,12 +41,14 @@ type botAIProvider struct {
 	Models  []string `json:"models"`
 }
 
-// botAIProviders is the model catalog shown in /app/config (IA tab). Only the
-// MiniMax model the product runs is listed; there is no router fallback.
+// botAIProviders is the model catalog shown in /app/config (IA tab) and the
+// allowlist botValidModelRef checks primary/fallback against. The backoffice
+// selector renders whatever this catalog returns, so listing a model here is
+// what makes it selectable by hand per restaurant.
 var botAIProviders = []botAIProvider{
 	{
 		ID: botProviderMiniMax, Label: "MiniMax (Coding Plan)", Wire: "anthropic",
-		Models: []string{"MiniMax-M3.1-Flash"},
+		Models: []string{"MiniMax-M3.1-Flash", "MiniMax-M4"},
 	},
 }
 

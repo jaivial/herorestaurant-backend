@@ -63,7 +63,13 @@ func (s *Server) botToolExecutorForTurn(restaurantID int, msg botWebhookMessage,
 				state.contactPhone = phone
 				// The agent decided this topic needs a human: keep redirecting
 				// while the customer stays on it (wa_bot_sticky_handoff_v1).
-				s.botOpenHandoff(ctx, restaurantID, msg.Sender, truncate(msg.Text, 160), "agent_contact", false)
+				// Only when the group message actually went out: opening the
+				// handoff after a failed send (or a duplicate suppression)
+				// would silence later requests the team never received
+				// (wa_bot_management_group_v1).
+				if botContactForwardedFromResult(out) && !msg.DuplicateRequest {
+					s.botOpenHandoff(ctx, restaurantID, msg.Sender, truncate(msg.Text, 160), "agent_contact", false)
+				}
 			}
 		}
 		return out, nil
@@ -88,6 +94,15 @@ func botContactPhoneFromResult(raw string) string {
 		return ""
 	}
 	return decoded.Phone
+}
+
+// botContactForwardedFromResult reports whether a send_contact result
+// actually reached the management group (forwarded_to_management).
+func botContactForwardedFromResult(raw string) bool {
+	var decoded struct {
+		Forwarded bool `json:"forwarded_to_management"`
+	}
+	return json.Unmarshal([]byte(raw), &decoded) == nil && decoded.Forwarded
 }
 
 func botJSON(v any) string {
@@ -452,8 +467,16 @@ func (s *Server) botToolSendContact(ctx context.Context, restaurantID int, msg b
 	// Coordination id: wa_bot_management_group_v1 - the agent's escalation
 	// forwards to the management group instead of sending the contact card.
 	sent := s.botForwardToManagement(ctx, restaurantID, msg, tenant, "agent_contact", strings.TrimSpace(in.RequestSummary), strings.TrimSpace(in.Message), msg.Language, s.botIsDuplicateRequest(msg))
+	instruction := "El cliente ya ha recibido la confirmación de que el equipo de gestión le contactará. No envíes otro mensaje salvo que pregunte algo distinto."
+	if !sent {
+		// The group message did not go out: the customer got the contact
+		// card fallback and the request stays recorded as pending
+		// (group_sent=false), so a later message re-forwards it. Never
+		// claim the team was notified.
+		instruction = "El aviso al equipo de gestión NO ha podido enviarse; al cliente se le ha dejado la tarjeta de contacto del restaurante. No afirmes que gestión ha sido avisada ni envíes otro mensaje salvo que pregunte algo distinto."
+	}
 	return botJSON(map[string]any{"sent": true, "forwarded_to_management": sent, "phone": "management_group",
-		"instruction": "El cliente ya ha recibido la confirmación de que el equipo de gestión le contactará. No envíes otro mensaje salvo que pregunte algo distinto."}), nil
+		"instruction": instruction}), nil
 }
 
 // botContactIntroText is the default explanation sent before a contact card.

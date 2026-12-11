@@ -9,6 +9,7 @@ import (
 func TestCanonicalPublicHostRedirectsOnceToFinalURL(t *testing.T) {
 	manifest := &seoRoutesManifest{
 		Redirects: map[string]string{
+			"/index.php":         "/",
 			"/menudeldia.php":    "/menu/41/menu-del-dia-41",
 			"/menuNavidad.php":   "/menu/50/menu-navidad-50",
 			"/menusdegrupos.php": "/menusdegrupos",
@@ -37,8 +38,13 @@ func TestCanonicalPublicHostRedirectsOnceToFinalURL(t *testing.T) {
 		{name: "HTTPS bare index", host: "alqueriavillacarmen.com", proto: "https", path: "/index.html", wantLocation: "https://www.alqueriavillacarmen.com/", wantStatus: http.StatusMovedPermanently},
 		{name: "HTTP bare index", host: "alqueriavillacarmen.com", proto: "http", path: "/index.html", wantLocation: "https://www.alqueriavillacarmen.com/", wantStatus: http.StatusMovedPermanently},
 		{name: "HTTPS www English index", host: "www.alqueriavillacarmen.com", proto: "https", path: "/en/index.html", wantLocation: "https://www.alqueriavillacarmen.com/en", wantStatus: http.StatusMovedPermanently},
+		{name: "bare HTTPS English index php", host: "alqueriavillacarmen.com", proto: "https", path: "/en/index.php?utm_source=seo", wantLocation: "https://www.alqueriavillacarmen.com/en?utm_source=seo", wantStatus: http.StatusMovedPermanently},
+		{name: "HTTP www English index php", host: "www.alqueriavillacarmen.com", proto: "http", path: "/en/index.php", wantLocation: "https://www.alqueriavillacarmen.com/en", wantStatus: http.StatusMovedPermanently},
+		{name: "bare HTTPS index php", host: "alqueriavillacarmen.com", proto: "https", path: "/index.php", wantLocation: "https://www.alqueriavillacarmen.com/", wantStatus: http.StatusMovedPermanently},
 		{name: "HTTPS bare postres", host: "alqueriavillacarmen.com", proto: "https", path: "/postres", wantLocation: "https://www.alqueriavillacarmen.com/postres", wantStatus: http.StatusMovedPermanently},
 		{name: "bare host menu slug", host: "alqueriavillacarmen.com", proto: "https", path: "/menu/42/slug-antiguo", wantLocation: "https://www.alqueriavillacarmen.com/menu/menu-fin-de-semana", wantStatus: http.StatusMovedPermanently},
+		{name: "bare host menu id trailing slash", host: "alqueriavillacarmen.com", proto: "https", path: "/menu/42/", wantLocation: "https://www.alqueriavillacarmen.com/menu/menu-fin-de-semana", wantStatus: http.StatusMovedPermanently},
+		{name: "bare host English menu id trailing slash", host: "alqueriavillacarmen.com", proto: "https", path: "/en/menu/42/?utm_source=seo", wantLocation: "https://www.alqueriavillacarmen.com/en/menu/menu-fin-de-semana?utm_source=seo", wantStatus: http.StatusMovedPermanently},
 		{name: "bare HTTPS retired page reaches SPA", host: "alqueriavillacarmen.com", proto: "https", path: "/confpostres.php", wantStatus: http.StatusGone},
 		{name: "HTTP www retired page reaches SPA", host: "www.alqueriavillacarmen.com", proto: "http", path: "/confpostres.php", wantStatus: http.StatusGone},
 		{name: "unknown path and query preserved", host: "alqueriavillacarmen.com", proto: "https", path: "/bodas?a=1", wantLocation: "https://www.alqueriavillacarmen.com/bodas?a=1", wantStatus: http.StatusMovedPermanently},

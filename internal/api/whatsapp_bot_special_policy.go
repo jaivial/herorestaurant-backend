@@ -233,9 +233,13 @@ func (s *Server) botManagementHandoff(ctx context.Context, restaurantID int, msg
 	}
 	sent := s.botForwardToManagement(ctx, restaurantID, msg, tenant, reason, botOperationLabel(operation), prefix, msg.Language, s.botIsDuplicateRequest(msg))
 	botCheckpoint("wa_bot_special_date_policy_v1", "restaurant_id=%d sender=%s reason=%s operation=%s forwarded=%t", restaurantID, msg.Sender, reason, operation, sent)
+	instruction := "La operación NO se ha realizado. La solicitud ya se ha enviado al equipo de gestión y el cliente ha sido avisado. No envíes ningún mensaje adicional."
+	if !sent {
+		instruction = "La operación NO se ha realizado. El aviso al equipo de gestión NO ha podido enviarse y queda registrado como pendiente; al cliente se le ha dejado la vía de contacto. No afirmes que gestión ha sido avisada ni envíes ningún mensaje adicional."
+	}
 	return botJSON(map[string]any{
 		"blocked": true, "reason": reason, "operation": operation, "forwarded": sent,
-		"instruction": "La operación NO se ha realizado. La solicitud ya se ha enviado al equipo de gestión y el cliente ha sido avisado. No envíes ningún mensaje adicional.",
+		"instruction": instruction,
 	})
 }
 

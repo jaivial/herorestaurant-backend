@@ -57,6 +57,8 @@ func TestSEOMenuTargetRedirectsLegacyIDAndPreservesEnglish(t *testing.T) {
 		found      bool
 	}{
 		{"/menu/42", "/menu/menu-arrocero", true},
+		{"/menu/42/", "/menu/menu-arrocero", true},
+		{"/en/menu/42/", "/en/menu/menu-arrocero", true},
 		{"/menu/42/menu-arrocero-42", "/menu/menu-arrocero", true},
 		{"/en/menu/42/cualquier-slug-antiguo", "/en/menu/menu-arrocero", true},
 		{"/menu/menu-arrocero", "", false},

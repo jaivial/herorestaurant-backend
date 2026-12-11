@@ -65,6 +65,45 @@ type botPipelineDecision struct {
 // node=handoff_repeat) must never forward "the team already has your request".
 const botRepeatHandoffMinConfidence = 0.25
 
+// Coordination id: wa_bot_management_group_v1 - a "repeat" verdict is only
+// trusted with evidence. The self-hosted Laya heads do not answer the
+// dynamic same_topic / same_request questions, and the pipeline used to
+// default same_topic=1.0, so EVERY message from a customer with an open
+// handoff (7 days, refreshed on each repeat) was suppressed as a duplicate
+// and never reached the management group - including a brand-new request
+// the next day. Without same_topic/same_request evidence the verdict is
+// only trusted while the handoff is fresh (the customer insisting right
+// after the forward); after botStickyRepeatWindow it is a new query.
+const botStickyRepeatWindow = 2 * time.Hour
+
+// Thresholds mirror pipeline/app.py SAME_TOPIC_MIN / SAME_REQUEST_MIN.
+const (
+	botSameTopicMin   = 0.55
+	botSameRequestMin = 0.6
+)
+
+// botRepeatVerdictTrusted reports whether a duplicate/repeat verdict from
+// the pipeline may suppress a new management-group message.
+func botRepeatVerdictTrusted(d botPipelineDecision, h *botHandoffState, now time.Time) bool {
+	var jev struct {
+		SameTopic   *float64 `json:"same_topic"`
+		SameRequest *float64 `json:"same_request"`
+	}
+	if len(d.Jev) > 0 {
+		_ = json.Unmarshal(d.Jev, &jev)
+	}
+	if jev.SameTopic != nil || jev.SameRequest != nil {
+		return (jev.SameTopic != nil && *jev.SameTopic >= botSameTopicMin) ||
+			(jev.SameRequest != nil && *jev.SameRequest >= botSameRequestMin)
+	}
+	// No evidence either way (Laya heads): only a fresh handoff counts as
+	// the customer insisting on the issue that was just forwarded.
+	if h == nil || h.UpdatedAt <= 0 {
+		return false
+	}
+	return now.Sub(time.UnixMilli(h.UpdatedAt)) <= botStickyRepeatWindow
+}
+
 type botPipelineLM struct {
 	Provider string `json:"provider"`
 	Model    string `json:"model"`
@@ -145,7 +184,7 @@ func (s *Server) botPipelineHandoffFact(ctx context.Context, restaurantID int, s
 	if err != nil || h == nil || h.Reason == botReasonEventCleared || time.Since(time.UnixMilli(h.UpdatedAt)) > botHandoffTTL {
 		return nil
 	}
-	return map[string]any{"topic": h.Topic, "reason": h.Reason, "repeats": h.Repeats}
+	return map[string]any{"topic": h.Topic, "reason": h.Reason, "repeats": h.Repeats, "updated_at_ms": h.UpdatedAt}
 }
 
 // botPipelineHistory renders the last turns as short "Rol: texto" lines.
@@ -278,6 +317,21 @@ func (s *Server) botApplyPipelineHandoff(ctx context.Context, restaurantID int, 
 		s.botOpenHandoff(ctx, restaurantID, msg.Sender, topic, reason, d.HandoffReason == "repeat")
 		botCheckpoint("wa_bot_sticky_handoff_v1", "restaurant_id=%d sender=%s reason=%s repeat=%t", restaurantID, msg.Sender, reason, d.HandoffReason == "repeat")
 	}
+	// Coordination id: wa_bot_management_group_v1 - the sticky handoff only
+	// opens when the group message actually went out (or, for a trusted
+	// repeat, was already out). Opening it after a failed group send would
+	// suppress every later message as a "duplicate" of a request the team
+	// never received.
+	openIfForwarded := func(forwarded bool, reason string) {
+		if !forwarded {
+			botCheckpoint("wa_bot_management_group_v1", "restaurant_id=%d sender=%s reason=%s handoff_not_opened group_send_failed=true pending=true", restaurantID, msg.Sender, reason)
+			return
+		}
+		if msg.DuplicateRequest && d.HandoffReason != "repeat" {
+			return // already open for the forwarded issue; keep its topic
+		}
+		open(reason)
+	}
 	switch d.Action {
 	case "reply":
 		// Deterministic answer (spam / wrong chat / manipulation attempt): no
@@ -294,35 +348,33 @@ func (s *Server) botApplyPipelineHandoff(ctx context.Context, restaurantID int, 
 		return s.botSameDayIntentGuard(ctx, restaurantID, msg, tenant)
 	case "handoff_extras":
 		botCheckpoint("booking_extras_change_blocked", "restaurant_id=%d sender=%s", restaurantID, msg.Sender)
-		s.botBlockExtrasChange(ctx, restaurantID, msg, tenant)
-		open("extras")
+		openIfForwarded(s.botBlockExtrasChange(ctx, restaurantID, msg, tenant), "extras")
 		return true
 	case "handoff_allergens":
-		s.botSendAllergenNotice(ctx, restaurantID, msg, tenant)
-		open("allergens")
+		openIfForwarded(s.botSendAllergenNotice(ctx, restaurantID, msg, tenant), "allergens")
 		return true
 	case "handoff_event":
-		s.botManagementHandoff(ctx, restaurantID, msg, tenant, botLocalizedHandoff(botEventHandoffText, botEventHandoffTextEN, d.Language), "event_booking", d.Intent)
-		open("event")
+		openIfForwarded(botManagementHandoffForwarded(s.botManagementHandoff(ctx, restaurantID, msg, tenant, botLocalizedHandoff(botEventHandoffText, botEventHandoffTextEN, d.Language), "event_booking", d.Intent)), "event")
 		return true
 	case "handoff_special_booking":
-		s.botManagementHandoff(ctx, restaurantID, msg, tenant, botLocalizedHandoff(botSpecialBookingHandoffText, botSpecialBookingHandoffTextEN, d.Language), "special_date_booking", d.Intent)
-		open("special_date_booking")
+		openIfForwarded(botManagementHandoffForwarded(s.botManagementHandoff(ctx, restaurantID, msg, tenant, botLocalizedHandoff(botSpecialBookingHandoffText, botSpecialBookingHandoffTextEN, d.Language), "special_date_booking", d.Intent)), "special_date_booking")
 		return true
 	case "handoff_human":
 		text := strings.TrimSpace(d.HandoffText)
 		if text == "" {
 			text = botContactIntroText("")
 		}
-		s.botManagementHandoff(ctx, restaurantID, msg, tenant, text, "human_"+d.HandoffReason, d.Intent)
-		open(d.HandoffReason)
+		openIfForwarded(botManagementHandoffForwarded(s.botManagementHandoff(ctx, restaurantID, msg, tenant, text, "human_"+d.HandoffReason, d.Intent)), d.HandoffReason)
 		return true
 	}
 	return false
 }
 
 // botPipelineForwardedFact lists the issues already forwarded to management
-// in the dedup window, for Jev's "same issue" question.
+// in the dedup window, for Jev's "same issue" question. Only requests whose
+// group message actually went out count: a failed send (group_sent=false)
+// must never dedup a later message, or the request is lost in silence
+// (wa_bot_management_group_v1).
 func (s *Server) botPipelineForwardedFact(ctx context.Context, restaurantID int, sender string) []map[string]any {
 	reqs, err := s.botConversation.RecentManagementRequests(ctx, restaurantID, sender, time.Now().Add(-botManagementDedupWindow))
 	if err != nil {
@@ -330,9 +382,21 @@ func (s *Server) botPipelineForwardedFact(ctx context.Context, restaurantID int,
 	}
 	out := make([]map[string]any, 0, len(reqs))
 	for _, r := range reqs {
+		if !r.GroupSent {
+			continue
+		}
 		out = append(out, map[string]any{"id": r.ID, "reason": r.Reason, "summary": r.Summary})
 	}
 	return out
+}
+
+// botManagementHandoffForwarded extracts the forwarded flag from a
+// botManagementHandoff JSON result.
+func botManagementHandoffForwarded(raw string) bool {
+	var out struct {
+		Forwarded bool `json:"forwarded"`
+	}
+	return json.Unmarshal([]byte(raw), &out) == nil && out.Forwarded
 }
 
 // botIsDuplicateRequest is the per-turn dedup verdict (set from the pipeline).

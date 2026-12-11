@@ -151,7 +151,8 @@ func (s *Server) botExtrasIntentGuard(ctx context.Context, restaurantID int, msg
 
 // botBlockExtrasChange delivers the AI notice + management contact card for an
 // extras change request. The requested change is never performed.
-func (s *Server) botBlockExtrasChange(ctx context.Context, restaurantID int, msg botWebhookMessage, tenant botTenantConfig) {
-	s.botForwardToManagement(ctx, restaurantID, msg, tenant, "extras", "", botManagementPrefixFor("extras", msg.Language), msg.Language, s.botIsDuplicateRequest(msg))
-	botCheckpoint("booking_extras_change_notified", "restaurant_id=%d sender=%s", restaurantID, msg.Sender)
+func (s *Server) botBlockExtrasChange(ctx context.Context, restaurantID int, msg botWebhookMessage, tenant botTenantConfig) bool {
+	forwarded := s.botForwardToManagement(ctx, restaurantID, msg, tenant, "extras", "", botManagementPrefixFor("extras", msg.Language), msg.Language, s.botIsDuplicateRequest(msg))
+	botCheckpoint("booking_extras_change_notified", "restaurant_id=%d sender=%s forwarded=%t", restaurantID, msg.Sender, forwarded)
+	return forwarded
 }

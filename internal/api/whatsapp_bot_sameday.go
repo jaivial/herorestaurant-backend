@@ -191,12 +191,16 @@ func (s *Server) botOwnedBookingDate(ctx context.Context, restaurantID int, book
 func (s *Server) botBlockSameDay(ctx context.Context, restaurantID int, msg botWebhookMessage, tenant botTenantConfig, operation string) string {
 	botCheckpoint("booking_same_day_blocked", "restaurant_id=%d operation=%s sender=%s date=%s", restaurantID, operation, msg.Sender, botTodayISO())
 	sent := s.botForwardToManagement(ctx, restaurantID, msg, tenant, "same_day", botOperationLabel(operation), botManagementPrefixFor("same_day", msg.Language), msg.Language, s.botIsDuplicateRequest(msg))
+	instruction := "La operación para HOY no se ha realizado. La solicitud ya se ha enviado al equipo de gestión y el cliente ha sido avisado. No envíes ningún mensaje adicional."
+	if !sent {
+		instruction = "La operación para HOY no se ha realizado. El aviso al equipo de gestión NO ha podido enviarse y queda registrado como pendiente; al cliente se le ha dejado la tarjeta de contacto para llamar hoy. No afirmes que gestión ha sido avisada ni envíes ningún mensaje adicional."
+	}
 	return botJSON(map[string]any{
 		"blocked":     true,
 		"reason":      "same_day",
 		"operation":   operation,
 		"forwarded":   sent,
-		"instruction": "La operación para HOY no se ha realizado. La solicitud ya se ha enviado al equipo de gestión y el cliente ha sido avisado. No envíes ningún mensaje adicional.",
+		"instruction": instruction,
 	})
 }
 
