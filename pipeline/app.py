@@ -577,6 +577,12 @@ class BotPipeline(dspy.Module):
         facts = req.facts
         recent = req.history[-8:]
         state = ("Historial:\n" + "\n".join(recent) + "\n\n" if recent else "") + "Último mensaje del cliente: " + req.text
+        # wa_bot_dup_history_v1: real Evolution conversation (with manual
+        # staff replies) when a handoff is open, so same_topic/same_request
+        # are judged on the full exchange, not the bot transcript alone.
+        evo_history = [str(line) for line in facts.get("conversation_history") or [] if line]
+        if evo_history:
+            state = "Conversación real de WhatsApp (Evolution):\n" + "\n".join(evo_history[-20:]) + "\n\n" + state
         handoff = facts.get("handoff") or {}
         handoff_topic = str(handoff.get("topic") or "")
         special_dates = {d["key"]: d["label"] for d in facts.get("special_dates") or [] if d.get("key")}
