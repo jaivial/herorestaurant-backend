@@ -648,6 +648,18 @@ func (s *Server) botProcessMessage(ctx context.Context, restaurantID int, msg bo
 			if derive {
 				handoff, _ := s.botConversation.GetHandoff(ctx, restaurantID, msg.Sender)
 				trusted = botRepeatVerdictTrusted(decision, handoff, time.Now())
+				// Coordination id: wa_bot_dup_history_v1 - decide with the
+				// real Evolution conversation history when available: new
+				// data, a different request kind or a manual staff reply
+				// override a duplicate verdict; clear restatement or
+				// insistence confirms it. History unavailable keeps the
+				// local evidence rule above, doubt resolves as new.
+				if history, ok := s.botFetchConversationHistory(ctx, restaurantID, msg.Sender, msg.MessageID); ok {
+					forwarded, _ := s.botConversation.RecentManagementRequests(ctx, restaurantID, msg.Sender, time.Now().Add(-botManagementDedupWindow))
+					ev := botAnalyzeDuplicateHistory(msg.Text, handoff, forwarded, history, msg.MessageID, time.Now())
+					trusted = ev.Duplicate
+					botCheckpoint("wa_bot_dup_history_v1", "restaurant_id=%d duplicate=%t reason=%s history_messages=%d", restaurantID, ev.Duplicate, ev.Reason, ev.Messages)
+				}
 			}
 			if !derive || !trusted {
 				msg.DuplicateRequest = false
