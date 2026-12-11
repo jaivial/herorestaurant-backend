@@ -60,11 +60,20 @@ func TestNormalizeAliases(t *testing.T) {
 		{"minimax-m3.1-flash", "minimax", "MiniMax-M3.1-Flash"},
 		{"minimax-m3-1-flash", "minimax", "MiniMax-M3.1-Flash"},
 		{"MiniMax-M3", "minimax", "MiniMax-M3"},
+		{"MiniMax-M4", "minimax", "MiniMax-M4"},
+		{"minimax-m4", "minimax", "MiniMax-M4"},
 	}
 	for _, c := range cases {
 		_, got := Normalize(c.provider, c.model)
 		if got != c.want {
 			t.Errorf("Normalize(%q) = %q, want %q", c.model, got, c.want)
 		}
+	}
+}
+
+func TestCostMiniMaxM4IsUnpricedUntilRateKnown(t *testing.T) {
+	got, priced := Cost("minimax", "MiniMax-M4", Tokens{Input: 1000, Output: 500}, time.Now())
+	if priced || got != 0 {
+		t.Fatalf("MiniMax-M4 without a published rate = (%v, %v), want (0, false)", got, priced)
 	}
 }

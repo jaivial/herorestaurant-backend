@@ -16,6 +16,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/go-chi/chi/v5"
@@ -44,6 +45,10 @@ type Server struct {
 	rateMu                sync.Mutex
 	spaOnce               sync.Once
 	spaHandler            http.Handler
+	// seoLiveIndex is the live public index (sitemap + item route status
+	// codes). Read from the sync timer goroutine, so it is an atomic pointer.
+	// Coordination id: seo_live_index_v1
+	seoLiveIndex atomic.Pointer[seoLiveIndex]
 	// fichajeMu serializes check-then-write clock operations. The active-entry
 	// invariant must hold even when two kiosk requests arrive concurrently.
 	fichajeMu sync.Mutex
@@ -1959,7 +1964,7 @@ func canonicalPublicHost(manifest *seoRoutesManifest) func(http.Handler) http.Ha
 					path = strings.TrimPrefix(path, "/en")
 				}
 				if legacyTarget, ok := manifest.Redirects[path]; ok {
-					target = localePrefix + legacyTarget
+					target = seoLocaleRedirectTarget(localePrefix, legacyTarget)
 				} else if menuTarget, ok := seoMenuTarget(manifest, r.URL.Path); ok {
 					target = menuTarget
 				}
@@ -1968,6 +1973,18 @@ func canonicalPublicHost(manifest *seoRoutesManifest) func(http.Handler) http.Ha
 			return
 		})
 	}
+}
+
+// seoLocaleRedirectTarget joins a locale prefix with a manifest redirect
+// target without creating a trailing-slash hop: /en/index.php resolves to
+// /en in one 301, not to /en/ (which trailingSlashRedirect then sends to
+// /en). The root target keeps its slash when there is no locale prefix.
+func seoLocaleRedirectTarget(localePrefix, target string) string {
+	joined := localePrefix + target
+	if len(joined) > 1 {
+		joined = strings.TrimSuffix(joined, "/")
+	}
+	return joined
 }
 
 func seoRedirect(w http.ResponseWriter, r *http.Request, target string) {
@@ -2061,30 +2078,58 @@ func serveSPAStatus(w http.ResponseWriter, r *http.Request, fsys fs.FS, name str
 	}
 }
 
+// seoLiveSnapshot resolves the restaurant of the request and builds the
+// snapshot the live index caches. Coordination id: seo_live_index_v1
+func (s *Server) seoLiveSnapshot(r *http.Request) (*seoLiveSnapshot, error) {
+	restaurantID, ok := s.resolveRestaurantID(r)
+	if !ok {
+		return nil, fmt.Errorf("no restaurant for the public index")
+	}
+	return s.seoLiveSnapshotFor(r.Context(), restaurantID)
+}
+
+// giftSEOStateFor adapts giftSEOLoad to the live index.
+func (s *Server) giftSEOStateFor(ctx context.Context, r *http.Request) giftSEOState {
+	return s.giftSEOLoad(ctx, r)
+}
+
 func (s *Server) publicSPAHandler() http.Handler {
 	s.spaOnce.Do(func() {
 		fallback := SPAHandler(s.cfg.StaticDir)
 		withMarkdown := newPublicMarkdownHandler(s.cfg.StaticDir, fallback, s.loadEditorialRiceMenus)
 		// Coordination id: gift_cards_seo_routes_v1
-		s.spaHandler = trailingSlashRedirect(s.giftSEOHandler(s.cfg.StaticDir, newEditorialRiceSSR(s.cfg.StaticDir, withMarkdown, s.loadEditorialRiceMenus)))
+		withGift := s.giftSEOHandler(s.cfg.StaticDir, newEditorialRiceSSR(s.cfg.StaticDir, withMarkdown, s.loadEditorialRiceMenus))
+		// Coordination id: seo_live_index_v1 - the live index sits outside
+		// giftSEOHandler so it answers /sitemap.xml before the baked one, and
+		// decides the status code of /platos/ and /vinos/ from the registry
+		// instead of from the image.
+		live := newSeoLiveIndex(s.cfg.StaticDir, withGift, s.seoLiveSnapshot, s.loadEditorialRiceMenus, s.giftSEOStateFor)
+		s.seoLiveIndex.Store(live)
+		s.spaHandler = trailingSlashRedirect(readSEORoutesManifest(os.DirFS(s.cfg.StaticDir)), live)
 	})
 	return s.spaHandler
 }
 
 // trailingSlashRedirect sends every public page URL with a trailing slash
 // (/contacto/, /en/) to its slashless canonical with one 301, so crawlers stop
-// finding a 200 duplicate of each page. Backslashes become slashes (browsers
-// read them as /) and leading slashes collapse to one, so //host/ or /\host/
-// can never become an off-site redirect.
+// finding a 200 duplicate of each page. A legacy menu URL (/menu/<id>/, also
+// under /en) resolves straight to its final slug instead of to /menu/<id>,
+// which the SPA would then redirect again. Backslashes become slashes
+// (browsers read them as /) and leading slashes collapse to one, so //host/
+// or /\host/ can never become an off-site redirect.
 // Coordination id: seo_trailing_slash_301_v1
-func trailingSlashRedirect(next http.Handler) http.Handler {
+func trailingSlashRedirect(manifest *seoRoutesManifest, next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		path := strings.ReplaceAll(r.URL.Path, "\\", "/")
 		if (r.Method == http.MethodGet || r.Method == http.MethodHead) &&
 			len(path) > 1 && strings.HasSuffix(path, "/") &&
 			!strings.HasPrefix(r.RequestURI, "/api/") && !strings.HasPrefix(path, "/backoffice/") {
+			target := "/" + strings.Trim(path, "/")
+			if menuTarget, ok := seoMenuTarget(manifest, path); ok {
+				target = menuTarget
+			}
 			log.Printf("[seo_trailing_slash_301_v1] redirect path=%q", path)
-			seoRedirect(w, r, "/"+strings.Trim(path, "/"))
+			seoRedirect(w, r, target)
 			return
 		}
 		next.ServeHTTP(w, r)
@@ -2118,7 +2163,7 @@ func SPAHandler(staticDir string) http.Handler {
 				redirectPath = strings.TrimPrefix(redirectPath, "/en")
 			}
 			if target, ok := manifest.Redirects[redirectPath]; ok {
-				seoRedirect(w, r, localePrefix+target)
+				seoRedirect(w, r, seoLocaleRedirectTarget(localePrefix, target))
 				return
 			}
 			if gonePaths[r.URL.Path] {

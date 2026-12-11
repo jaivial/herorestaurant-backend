@@ -88,6 +88,18 @@ func (s *Server) giftSEOHandler(staticDir string, next http.Handler) http.Handle
 		if strings.HasPrefix(bare, "/en/") {
 			bare = strings.TrimPrefix(bare, "/en")
 		}
+		// Coordination id: gift_cards_seo_routes_v1 - the gift card pages exist
+		// only in Spanish. /en/tarjetas-regalo used to answer 200 with a
+		// canonical pointing at the Spanish URL while the sitemap declared it as
+		// the English alternate: an hreflang/canonical conflict that Search
+		// Console reports as "Duplicada: Google ha elegido una versión canónica
+		// diferente a la del usuario". One 301 to the Spanish page instead, and
+		// the sitemap stops declaring the alternate.
+		if bare != path && (bare == "/tarjetas-regalo" || strings.HasPrefix(bare, "/tarjetas-regalo/") ||
+			strings.HasPrefix(bare, "/gc/") || bare == "/regala" || bare == "/regala.php") {
+			seoRedirect(w, r, bare)
+			return
+		}
 		switch {
 		case path == "/sitemap.xml":
 			s.giftServeSitemap(staticDir, w, r, next)
@@ -106,11 +118,11 @@ func (s *Server) giftSEOHandler(staticDir string, next http.Handler) http.Handle
 			return
 		case bare == "/tarjetas-regalo":
 			st := s.giftSEOLoad(r.Context(), r)
-			s.giftServeShell(staticDir, w, r, giftCatalogHead(st, !st.ready || len(st.products) == 0), false)
+			s.giftServeShell(staticDir, w, r, giftCatalogHead(st, !st.ready || len(st.products) == 0), false, giftCatalogBody(st))
 			return
 		case strings.HasPrefix(bare, "/gc/v/") || bare == "/tarjetas-regalo/checkout" || bare == "/tarjetas-regalo/recuperar" ||
 			strings.HasPrefix(bare, "/tarjetas-regalo/pedido/") || strings.HasPrefix(bare, "/tarjetas-regalo/t/"):
-			s.giftServeShell(staticDir, w, r, giftPrivateHead(), true)
+			s.giftServeShell(staticDir, w, r, giftPrivateHead(), true, "")
 			return
 		case strings.HasPrefix(bare, "/tarjetas-regalo/"):
 			slug := strings.TrimPrefix(bare, "/tarjetas-regalo/")
@@ -124,25 +136,44 @@ func (s *Server) giftSEOHandler(staticDir string, next http.Handler) http.Handle
 				serveSPAStatus(w, r, os.DirFS(staticDir), "404.html", http.StatusNotFound)
 				return
 			}
-			s.giftServeShell(staticDir, w, r, giftProductHead(st, p), p.SEO.Noindex)
+			body := ""
+			if !p.SEO.Noindex {
+				body = giftProductBody(st, p)
+			}
+			s.giftServeShell(staticDir, w, r, giftProductHead(st, p), p.SEO.Noindex, body)
 			return
 		}
 		next.ServeHTTP(w, r)
 	})
 }
 
-func (s *Server) giftServeShell(staticDir string, w http.ResponseWriter, r *http.Request, head string, noindex bool) {
-	body, err := os.ReadFile(filepath.Join(staticDir, "gift-shell.html"))
-	if err != nil || !bytes.Contains(body, []byte(giftSEOHeadMarker)) {
+// giftShellEmptyMain is the empty <main> of gift-shell.html: the app renders
+// the gift card pages on the client, so the served HTML had no body at all and
+// Googlebot crawled a page with an empty <main> ("Rastreada: actualmente sin
+// indexar"). Coordination id: gift_cards_seo_routes_v1
+const (
+	giftShellEmptyMain = `<main class="client-main"></main>`
+	giftSSRAttribute   = `data-seo-ssr="1"`
+)
+
+func (s *Server) giftServeShell(staticDir string, w http.ResponseWriter, r *http.Request, head string, noindex bool, body string) {
+	shell, err := os.ReadFile(filepath.Join(staticDir, "gift-shell.html"))
+	if err != nil || !bytes.Contains(shell, []byte(giftSEOHeadMarker)) {
 		// Older builds without the shell: index.html, head appended.
-		body, err = os.ReadFile(filepath.Join(staticDir, "index.html"))
+		shell, err = os.ReadFile(filepath.Join(staticDir, "index.html"))
 		if err != nil {
 			http.Error(w, "Service temporarily unavailable", http.StatusServiceUnavailable)
 			return
 		}
-		body = bytes.Replace(body, []byte("</head>"), []byte(giftSEOHeadMarker+"</head>"), 1)
+		shell = bytes.Replace(shell, []byte("</head>"), []byte(giftSEOHeadMarker+"</head>"), 1)
 	}
-	body = bytes.Replace(body, []byte(giftSEOHeadMarker), []byte(head), 1)
+	shell = bytes.Replace(shell, []byte(giftSEOHeadMarker), []byte(head), 1)
+	// The server-rendered body is marked so the client drops it before
+	// hydrating (it is not part of the app tree).
+	if body != "" {
+		shell = bytes.Replace(shell, []byte(giftShellEmptyMain),
+			[]byte(`<main class="client-main"><div `+giftSSRAttribute+` data-testid="seo-gift-ssr-body" data-coordination-id="gift_cards_seo_routes_v1">`+body+`</div></main>`), 1)
+	}
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
 	if noindex {
 		w.Header().Set("X-Robots-Tag", "noindex, nofollow")
@@ -152,7 +183,7 @@ func (s *Server) giftServeShell(staticDir string, w http.ResponseWriter, r *http
 	}
 	w.WriteHeader(http.StatusOK)
 	if r.Method != http.MethodHead {
-		_, _ = w.Write(body)
+		_, _ = w.Write(shell)
 	}
 }
 
@@ -260,8 +291,96 @@ func giftPrivateHead() string {
 	return giftHead("Tarjetas regalo | Alquería Villa Carmen", "Gestión privada de tarjetas regalo de Alquería Villa Carmen.", "", "", "website", true)
 }
 
+// giftCrumbsHTML renders the breadcrumbs of a gift card page so the served HTML
+// carries the same navigation the app draws after hydration.
+func giftCrumbsHTML(extra string) string {
+	e := html.EscapeString
+	var b strings.Builder
+	b.WriteString(`<nav data-testid="seo-gift-crumbs" aria-label="Migas de pan"><ol>`)
+	b.WriteString(`<li data-testid="seo-gift-crumb-home"><a href="/">Inicio</a></li>`)
+	if extra != "" {
+		b.WriteString(`<li data-testid="seo-gift-crumb-catalog"><a href="/tarjetas-regalo">Tarjetas regalo</a></li>` +
+			`<li data-testid="seo-gift-crumb-current" aria-current="page">` + e(extra) + `</li>`)
+	} else {
+		b.WriteString(`<li data-testid="seo-gift-crumb-current" aria-current="page">Tarjetas regalo</li>`)
+	}
+	b.WriteString(`</ol></nav>`)
+	return b.String()
+}
+
+// giftConditionsHTML turns the conditions Markdown into a list. Only the
+// list markers are interpreted; everything else is escaped text.
+func giftConditionsHTML(markdown string) string {
+	var items []string
+	for _, line := range strings.Split(markdown, "\n") {
+		line = strings.TrimSpace(line)
+		line = strings.TrimPrefix(line, "- ")
+		line = strings.TrimSpace(strings.ReplaceAll(line, "**", ""))
+		if line == "" {
+			continue
+		}
+		items = append(items, `<li data-testid="seo-gift-condition">`+html.EscapeString(line)+`</li>`)
+	}
+	if len(items) == 0 {
+		return ""
+	}
+	return `<h2 data-testid="seo-gift-conditions-title">Condiciones</h2>` +
+		`<ul data-testid="seo-gift-conditions">` + strings.Join(items, "") + `</ul>`
+}
+
+func giftPriceLabel(p *giftcards.Product) string {
+	currency := firstNonEmpty(p.Currency, "EUR")
+	return fmt.Sprintf("%.2f %s", float64(p.PriceCents)/100, currency)
+}
+
+// giftProductBody is the server-rendered body of a gift card landing page.
+// Coordination id: gift_cards_seo_routes_v1 - the shell used to serve an empty
+// <main> and Googlebot declined to index the page.
+func giftProductBody(st giftSEOState, p *giftcards.Product) string {
+	e := html.EscapeString
+	var b strings.Builder
+	b.WriteString(giftCrumbsHTML(p.Name))
+	b.WriteString(`<h1 data-testid="seo-gift-title">` + e(firstNonEmpty(p.SEO.H1, p.Name)) + `</h1>`)
+	if desc := firstNonEmpty(p.SEO.Description, p.Description); desc != "" {
+		b.WriteString(`<p data-testid="seo-gift-description">` + e(desc) + `</p>`)
+	}
+	b.WriteString(`<p data-testid="seo-gift-price">` + e(giftPriceLabel(p)) + `</p>`)
+	if p.PeoplePerCard > 0 {
+		b.WriteString(`<p data-testid="seo-gift-people">` + e(fmt.Sprintf("Para %d persona(s).", p.PeoplePerCard)) + `</p>`)
+	}
+	if p.ValidityMonths > 0 {
+		b.WriteString(`<p data-testid="seo-gift-validity">` + e(fmt.Sprintf("Validez: %d meses desde la compra.", p.ValidityMonths)) + `</p>`)
+	}
+	if p.SoldOut {
+		b.WriteString(`<p data-testid="seo-gift-soldout">Agotada temporalmente.</p>`)
+	}
+	b.WriteString(`<p data-testid="seo-gift-catalog-link"><a href="/tarjetas-regalo">Ver todas las tarjetas regalo</a></p>`)
+	b.WriteString(giftConditionsHTML(p.ConditionsMD))
+	return b.String()
+}
+
+// giftCatalogBody is the server-rendered body of the catalogue.
+func giftCatalogBody(st giftSEOState) string {
+	e := html.EscapeString
+	var b strings.Builder
+	b.WriteString(giftCrumbsHTML(""))
+	b.WriteString(`<h1 data-testid="seo-gift-catalog-title">Tarjetas regalo</h1>`)
+	b.WriteString(`<p data-testid="seo-gift-catalog-description">` + e(giftSEOCatalogDesc) + `</p>`)
+	if len(st.products) > 0 {
+		b.WriteString(`<ul data-testid="seo-gift-catalog-list">`)
+		for _, p := range st.products {
+			b.WriteString(`<li data-testid="seo-gift-catalog-item-` + e(p.Slug) + `"><a href="/tarjetas-regalo/` + e(p.Slug) + `">` +
+				e(firstNonEmpty(p.SEO.H1, p.Name)) + `</a> — ` + e(giftPriceLabel(p)) + `</li>`)
+		}
+		b.WriteString(`</ul>`)
+	}
+	return b.String()
+}
+
 // giftServeSitemap appends the catalogue and every active, indexable product
-// (only once Stripe is ready) to the prerendered sitemap.xml.
+// (only once Stripe is ready) to the prerendered sitemap.xml. It is the
+// fallback for when the live index (seo_live_index_v1) cannot read the
+// registry; the live index replaces these entries on every normal request.
 func (s *Server) giftServeSitemap(staticDir string, w http.ResponseWriter, r *http.Request, next http.Handler) {
 	body, err := os.ReadFile(filepath.Join(staticDir, "sitemap.xml"))
 	if err != nil {
@@ -272,14 +391,14 @@ func (s *Server) giftServeSitemap(staticDir string, w http.ResponseWriter, r *ht
 	if st.ready && len(st.products) > 0 && !bytes.Contains(body, []byte("/tarjetas-regalo<")) {
 		var b strings.Builder
 		latest := ""
+		// The gift card pages are Spanish only: no /en alternate is declared.
 		entry := func(path, lastmod string) {
 			loc := html.EscapeString(st.origin + path)
 			lm := ""
 			if lastmod != "" {
 				lm = "<lastmod>" + lastmod + "</lastmod>"
 			}
-			en := html.EscapeString(st.origin + "/en" + path)
-			fmt.Fprintf(&b, "  <url><loc>%s</loc>%s<xhtml:link rel=\"alternate\" hreflang=\"es\" href=\"%s\"/><xhtml:link rel=\"alternate\" hreflang=\"en\" href=\"%s\"/><xhtml:link rel=\"alternate\" hreflang=\"x-default\" href=\"%s\"/></url>\n", loc, lm, loc, en, loc)
+			fmt.Fprintf(&b, "  <url><loc>%s</loc>%s<xhtml:link rel=\"alternate\" hreflang=\"es\" href=\"%s\"/><xhtml:link rel=\"alternate\" hreflang=\"x-default\" href=\"%s\"/></url>\n", loc, lm, loc, loc)
 		}
 		for _, p := range st.products {
 			if lm := st.updated[p.ID]; lm > latest {
