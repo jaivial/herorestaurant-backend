@@ -184,16 +184,21 @@ func (s *Server) botToolCreateSpecialBooking(ctx context.Context, restaurantID i
 		botCheckpoint("wa_bot_special_crud_v1", "restaurant_id=%d tool=create_special_booking date=%s rejected=%v", restaurantID, dateISO, err)
 		return botJSON(map[string]any{"error": err.Error()}), nil
 	}
-	id, err := s.boInsertBooking(ctx, restaurantID, booking)
+	id, duplicate, err := s.boInsertBooking(ctx, restaurantID, booking)
 	if err != nil {
 		return botJSON(map[string]any{"error": "error creando la reserva especial"}), nil
 	}
-	// Same notifications as every other booking (WhatsApp + email), plus the
-	// special summary / QR the festive flow expects.
-	s.botNotifySpecialBooking(ctx, restaurantID, int64(id), booking)
-	botCheckpoint("wa_bot_special_crud_v1", "restaurant_id=%d tool=create_special_booking booking_id=%d date=%s people=%d", restaurantID, id, dateISO, in.People)
+	// bo_booking_idempotent_create_v1: an identical retry returns the
+	// existing booking; do not notify the customer a second time.
+	if !duplicate {
+		// Same notifications as every other booking (WhatsApp + email), plus the
+		// special summary / QR the festive flow expects.
+		s.botNotifySpecialBooking(ctx, restaurantID, int64(id), booking)
+	}
+	botCheckpoint("wa_bot_special_crud_v1", "restaurant_id=%d tool=create_special_booking booking_id=%d date=%s people=%d duplicate=%t", restaurantID, id, dateISO, in.People, duplicate)
 	return botJSON(map[string]any{
-		"created":            true,
+		"created":            !duplicate,
+		"duplicate":          duplicate,
 		"booking_id":         id,
 		"date":               dateISO,
 		"time":               botClipTime(booking.ReservationTime),

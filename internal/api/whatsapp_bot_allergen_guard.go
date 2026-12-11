@@ -55,11 +55,12 @@ func (s *Server) botAllergenIntentGuard(ctx context.Context, restaurantID int, m
 }
 
 // botSendAllergenNotice delivers the food-safety notice + contact card.
-func (s *Server) botSendAllergenNotice(ctx context.Context, restaurantID int, msg botWebhookMessage, tenant botTenantConfig) {
+func (s *Server) botSendAllergenNotice(ctx context.Context, restaurantID int, msg botWebhookMessage, tenant botTenantConfig) bool {
 	prefix := botManagementPrefixFor("allergens", msg.Language)
 	if msg.Language != "en" && msg.Language != "other" {
 		prefix += " Si lo desea, también puedo anotar la alergia o intolerancia en los comentarios de su reserva."
 	}
-	s.botForwardToManagement(ctx, restaurantID, msg, tenant, "allergens", "", prefix, msg.Language, s.botIsDuplicateRequest(msg))
-	botCheckpoint("wa_bot_allergen_handoff_v1", "restaurant_id=%d sender=%s", restaurantID, msg.Sender)
+	forwarded := s.botForwardToManagement(ctx, restaurantID, msg, tenant, "allergens", "", prefix, msg.Language, s.botIsDuplicateRequest(msg))
+	botCheckpoint("wa_bot_allergen_handoff_v1", "restaurant_id=%d sender=%s forwarded=%t", restaurantID, msg.Sender, forwarded)
+	return forwarded
 }

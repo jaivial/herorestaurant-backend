@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/go-chi/chi/v5"
 
@@ -183,7 +184,7 @@ func (s *Server) handleBOBookingCreate(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	id, err := s.boInsertBooking(r.Context(), a.ActiveRestaurantID, booking)
+	id, duplicate, err := s.boInsertBooking(r.Context(), a.ActiveRestaurantID, booking)
 	if err != nil {
 		httpx.WriteError(w, http.StatusInternalServerError, "Error creando booking")
 		return
@@ -203,8 +204,27 @@ func (s *Server) handleBOBookingCreate(w http.ResponseWriter, r *http.Request) {
 	out, err := s.boFetchBookingByID(r.Context(), a.ActiveRestaurantID, id)
 	if err != nil {
 		httpx.WriteJSON(w, http.StatusOK, map[string]any{
-			"success": true,
-			"id":      id,
+			"success":   true,
+			"id":        id,
+			"duplicate": duplicate,
+		})
+		return
+	}
+	// Coordination id: bo_booking_idempotent_create_v1 - a double submit /
+	// retry of the identical booking inside the dedup window returns the
+	// booking that already exists: no second row, no second WhatsApp/email,
+	// no second webhook.
+	if duplicate {
+		log.Printf("[bo_booking_idempotent_create_v1] restaurant=%d booking=%d duplicate_create_suppressed=true", a.ActiveRestaurantID, id)
+		httpx.WriteJSON(w, http.StatusOK, map[string]any{
+			"success":            true,
+			"id":                 id,
+			"booking":            out,
+			"duplicate":          true,
+			"message":            "Esta reserva ya estaba creada; no se ha duplicado.",
+			"notifications_sent": false,
+			"whatsapp_sent":      false,
+			"email_sent":         false,
 		})
 		return
 	}
@@ -1066,114 +1086,132 @@ func (s *Server) boFetchActiveGroupMenuTitleAndPrincipales(ctx context.Context, 
 	return t, principales.String, nil
 }
 
-func (s *Server) boInsertBooking(ctx context.Context, restaurantID int, b boNormalizedBooking) (int, error) {
+// boBookingDuplicateWindow bounds the idempotent-create guard
+// (bo_booking_idempotent_create_v1): re-submitting the IDENTICAL booking
+// (double click, retry after a slow response) inside this window returns
+// the booking that already exists instead of inserting a second row and
+// notifying the customer twice. A booking that differs in any stored field
+// is a different booking and is always created.
+const boBookingDuplicateWindow = 2 * time.Minute
+
+// boBookingColumn is one stored bookings column of a backoffice create:
+// the MySQL/SQLite name, the PostgreSQL name/type and the bound value.
+type boBookingColumn struct {
+	name   string
+	pgName string
+	pgType string
+	value  any
+}
+
+func boBookingColumns(restaurantID int, b boNormalizedBooking) []boBookingColumn {
+	return []boBookingColumn{
+		{"restaurant_id", "restaurant_id", "integer", restaurantID},
+		{"reservation_date", "reservation_date", "date", b.ReservationDate},
+		{"party_size", "party_size", "integer", b.PartySize},
+		{"children", "children", "integer", b.Children},
+		{"reservation_time", "reservation_time", "time", b.ReservationTime},
+		{"customer_name", "customer_name", "text", b.CustomerName},
+		{"contact_phone", "contact_phone", "text", b.ContactPhone},
+		{"contact_phone_country_code", "contact_phone_country_code", "text", b.ContactPhoneCountryCode},
+		{"commentary", "commentary", "text", nullableStringOrNil(b.Commentary)},
+		{"arroz_type", "arroz_type", "text", b.ArrozTypeJSON},
+		{"arroz_servings", "arroz_servings", "text", b.ArrozServingsJSON},
+		{"babyStrollers", `"babyStrollers"`, "integer", b.BabyStrollers},
+		{"highChairs", `"highChairs"`, "integer", b.HighChairs},
+		{"contact_email", "contact_email", "text", b.ContactEmail},
+		{"special_menu", "special_menu", "smallint", boolToTinyint(b.SpecialMenu)},
+		{"menu_de_grupo_id", "menu_de_grupo_id", "integer", b.MenuDeGrupoID},
+		{"menu_de_grupo_assigned", "menu_de_grupo_assigned", "smallint", boolToTinyint(b.MenuDeGrupoAssigned)},
+		{"principales_json", "principales_json", "text", b.PrincipalesJSON},
+		{"extras_json", "extras_json", "text", b.ExtrasJSON},
+		{"table_number", "table_number", "text", nullableStringOrNil(b.TableNumber)},
+		{"preferred_floor_number", "preferred_floor_number", "integer", nullableInt64OrNil(b.PreferredFloorNumber)},
+		{"is_special_booking", "is_special_booking", "smallint", boolToTinyint(b.IsSpecialBooking)},
+		{"is_prereserva", "is_prereserva", "smallint", boolToTinyint(b.IsPrereserva)},
+		{"special_json", "special_json", "text", nullableStringOrNilFromAny(b.SpecialJSON)},
+		// Coordination id: mobility_issues_v1
+		{"has_mobility_issues", "has_mobility_issues", "smallint", boolToTinyint(b.HasMobilityIssues)},
+		{"mobility_people", "mobility_people", "integer", b.MobilityPeople},
+	}
+}
+
+// boFindRecentIdenticalBooking returns the id of an identical booking
+// created inside the dedup window, or 0. It runs inside the create
+// transaction after lockBookingDays, so two concurrent identical submits
+// for the same restaurant/day are serialised and the second one sees the
+// first one's row.
+// boRecentIdenticalBookingQuery builds the null-safe identical-booking
+// lookup for the active dialect.
+func boRecentIdenticalBookingQuery(cols []boBookingColumn) (string, []any) {
+	seconds := int(boBookingDuplicateWindow / time.Second)
+	var mysqlConds, pgConds []string
+	args := make([]any, 0, len(cols))
+	for _, c := range cols {
+		mysqlConds = append(mysqlConds, c.name+" <=> ?")
+		pgConds = append(pgConds, c.pgName+" IS NOT DISTINCT FROM CAST(? AS "+c.pgType+")")
+		args = append(args, c.value)
+	}
+	return nativeSQL(
+		"SELECT id FROM bookings WHERE "+strings.Join(mysqlConds, " AND ")+
+			fmt.Sprintf(" AND added_date >= NOW() - INTERVAL %d SECOND ORDER BY id DESC LIMIT 1", seconds),
+		"SELECT id FROM bookings WHERE "+strings.Join(pgConds, " AND ")+
+			fmt.Sprintf(" AND added_date >= now() - make_interval(secs => %d) ORDER BY id DESC LIMIT 1", seconds),
+	), args
+}
+
+func boFindRecentIdenticalBooking(ctx context.Context, tx *sql.Tx, cols []boBookingColumn) (int, error) {
+	query, args := boRecentIdenticalBookingQuery(cols)
+	var id int
+	err := tx.QueryRowContext(ctx, query, args...).Scan(&id)
+	if errors.Is(err, sql.ErrNoRows) {
+		return 0, nil
+	}
+	return id, err
+}
+
+// boInsertBooking inserts a backoffice booking, or returns the identical
+// booking created moments ago (duplicate=true) without inserting or
+// touching occupancy again (bo_booking_idempotent_create_v1).
+func (s *Server) boInsertBooking(ctx context.Context, restaurantID int, b boNormalizedBooking) (int, bool, error) {
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
-		return 0, err
+		return 0, false, err
 	}
 	defer func() { _ = tx.Rollback() }()
 	if err := lockBookingDays(ctx, tx, restaurantID, b.ReservationDate); err != nil {
-		return 0, err
+		return 0, false, err
 	}
-
-	id64, err := sqldb.InsertID(ctx, sqlDialect, tx, nativeSQL(`
-		INSERT INTO bookings (
-			restaurant_id,
-			reservation_date,
-			party_size,
-			children,
-			reservation_time,
-			customer_name,
-			contact_phone,
-			contact_phone_country_code,
-			commentary,
-			arroz_type,
-			arroz_servings,
-			babyStrollers,
-			highChairs,
-			contact_email,
-			special_menu,
-			menu_de_grupo_id,
-			menu_de_grupo_assigned,
-			principales_json,
-			extras_json,
-			table_number,
-			preferred_floor_number,
-			is_special_booking,
-			is_prereserva,
-			special_json,
-			has_mobility_issues,
-			mobility_people
-		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-	`, `
-		INSERT INTO bookings (
-			restaurant_id,
-			reservation_date,
-			party_size,
-			children,
-			reservation_time,
-			customer_name,
-			contact_phone,
-			contact_phone_country_code,
-			commentary,
-			arroz_type,
-			arroz_servings,
-			"babyStrollers",
-			"highChairs",
-			contact_email,
-			special_menu,
-			menu_de_grupo_id,
-			menu_de_grupo_assigned,
-			principales_json,
-			extras_json,
-			table_number,
-			preferred_floor_number,
-			is_special_booking,
-			is_prereserva,
-			special_json,
-			has_mobility_issues,
-			mobility_people
-		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-	`), "id",
-		restaurantID,
-		b.ReservationDate,
-		b.PartySize,
-		b.Children,
-		b.ReservationTime,
-		b.CustomerName,
-		b.ContactPhone,
-		b.ContactPhoneCountryCode,
-		nullableStringOrNil(b.Commentary),
-		b.ArrozTypeJSON,
-		b.ArrozServingsJSON,
-		b.BabyStrollers,
-		b.HighChairs,
-		b.ContactEmail,
-		boolToTinyint(b.SpecialMenu),
-		b.MenuDeGrupoID,
-		boolToTinyint(b.MenuDeGrupoAssigned),
-		b.PrincipalesJSON,
-		b.ExtrasJSON,
-		nullableStringOrNil(b.TableNumber),
-		nullableInt64OrNil(b.PreferredFloorNumber),
-		boolToTinyint(b.IsSpecialBooking),
-		boolToTinyint(b.IsPrereserva),
-		nullableStringOrNilFromAny(b.SpecialJSON),
-		// Coordination id: mobility_issues_v1
-		boolToTinyint(b.HasMobilityIssues),
-		b.MobilityPeople,
-	)
+	cols := boBookingColumns(restaurantID, b)
+	if existingID, err := boFindRecentIdenticalBooking(ctx, tx, cols); err != nil {
+		return 0, false, err
+	} else if existingID > 0 {
+		if err := tx.Commit(); err != nil {
+			return 0, false, err
+		}
+		return existingID, true, nil
+	}
+	names := make([]string, len(cols))
+	pgNames := make([]string, len(cols))
+	placeholders := make([]string, len(cols))
+	args := make([]any, len(cols))
+	for i, c := range cols {
+		names[i], pgNames[i], placeholders[i], args[i] = c.name, c.pgName, "?", c.value
+	}
+	id64, err := sqldb.InsertID(ctx, sqlDialect, tx, nativeSQL(
+		"INSERT INTO bookings ("+strings.Join(names, ", ")+") VALUES ("+strings.Join(placeholders, ", ")+")",
+		"INSERT INTO bookings ("+strings.Join(pgNames, ", ")+") VALUES ("+strings.Join(placeholders, ", ")+")",
+	), "id", args...)
 	if err != nil {
-		return 0, err
+		return 0, false, err
 	}
 	// Track occupancy for the selected floor on the reservation date.
 	if err := s.applyBookingLocationOccupancy(ctx, tx, restaurantID, b.ReservationDate, b.PreferredFloorNumber, nil, b.PartySize, +1); err != nil {
-		return 0, err
+		return 0, false, err
 	}
 	if err := tx.Commit(); err != nil {
-		return 0, err
+		return 0, false, err
 	}
-	return int(id64), nil
+	return int(id64), false, nil
 }
 
 func (s *Server) boUpdateBooking(ctx context.Context, restaurantID int, id int, b boNormalizedBooking) error {

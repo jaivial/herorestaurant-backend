@@ -734,6 +734,7 @@ Body (JSON):
 
 Response:
 - `{ success: true, booking: Booking, notifications_sent: boolean, whatsapp_sent: boolean, email_sent: boolean }`
+- Idempotent create (`bo_booking_idempotent_create_v1`): re-submitting the identical booking within 2 minutes (double click / retry) returns the existing booking with `duplicate: true` and `notifications_sent/whatsapp_sent/email_sent: false`; no second row and no second notification. A booking differing in any stored field is created normally.
 - If WhatsApp/Email fail: includes `notification_warning` field with error details.
 - `{ success: false, message: string }`
 
