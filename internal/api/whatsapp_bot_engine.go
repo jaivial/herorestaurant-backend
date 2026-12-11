@@ -66,6 +66,10 @@ type botLoopResult struct {
 	Failed      int          // of those, how many reported an error
 	Exhausted   bool         // budget spent and the model still asked for a tool
 	Interrupted bool         // model call failed or the turn deadline passed after tools ran
+	// ProviderExhausted: the provider failed transiently (429/529/5xx) and
+	// every retry is spent (wa_bot_llm_retry_v1). The caller cools the
+	// conversation down and notifies management; no wrap-up call was made.
+	ProviderExhausted bool
 }
 
 // botModelCaller performs one model call for the loop and reports which
@@ -469,6 +473,12 @@ func botTranscriptHasToolResult(msgs []botMessage) bool {
 // call failed, context too long, or the turn deadline passed) after tools ran.
 const botInterruptedText = "No he podido terminar tu petición: el proceso se interrumpió antes de acabar. Algunas acciones anteriores podrían haberse aplicado; no puedo confirmar que todo haya quedado terminado."
 
+// botProviderFailureText is the canned apology for a transient provider
+// failure whose retries are spent (wa_bot_llm_retry_v1). It is sent WITHOUT
+// any further model call: asking the same overloaded provider to write the
+// apology is what left the customer without an answer on 2026-12-11.
+const botProviderFailureText = "Perdona, ahora mismo tengo un problema técnico y no he podido terminar tu petición. Algunas acciones anteriores podrían haberse aplicado; no puedo confirmar que todo haya quedado terminado. ¿Puedes intentarlo de nuevo en unos minutos?"
+
 // botInterrupted ends the turn without any further model or tool call. Before
 // any tool ran there is nothing to report, so the error goes to the caller
 // (which sends its usual fallback). After tools ran, the customer gets the
@@ -531,6 +541,7 @@ func botResultErrorPreview(out string, execErr error) string {
 
 func (s *Server) botInterrupted(ctx context.Context, call botModelCaller, system string, result *botLoopResult, msgs []botMessage, reason string, err error) (botLoopResult, error) {
 	result.Messages = msgs
+	result.ProviderExhausted = botProviderTransientExhausted(err)
 	if result.Ran == 0 {
 		return *result, err
 	}
@@ -538,6 +549,15 @@ func (s *Server) botInterrupted(ctx context.Context, call botModelCaller, system
 	// strings, tokens or customer content. Only a fixed class is recorded.
 	botCheckpointCtx(ctx, "wa_bot_iter_cap_v1", "interrupted reason=%s class=%s terminal=%t iterations=%d ran=%d failed=%d tools=%s", reason, botErrClass(err), botErrTerminal(err), result.Iterations, result.Ran, result.Failed, strings.Join(result.ToolCalls, ","))
 	result.Interrupted = true
+	if result.ProviderExhausted {
+		// wa_bot_llm_retry_v1: the provider just failed every retry, so the
+		// grounded wrap-up would only fail again against the same overload.
+		// Close with the canned apology and spend no further model call.
+		status, _ := botProviderHTTPStatus(err)
+		botCheckpointCtx(ctx, "wa_bot_llm_retry_v1", "status=%d decision=canned_apology_no_wrapup iterations=%d ran=%d", status, result.Iterations, result.Ran)
+		result.Messages = append(msgs, botMessage{Role: "assistant", Content: []botBlock{{Type: "text", Text: botProviderFailureText}}})
+		return *result, nil
+	}
 	// wa_bot_interrupted_grounded_v1: a deadline-exhausted turn already holds
 	// the facts in its tool_results. Answer with the grounded no-tools wrap-up
 	// (wa_bot_grounded_wrapup_v1) instead of the fixed interrupted text; fall
