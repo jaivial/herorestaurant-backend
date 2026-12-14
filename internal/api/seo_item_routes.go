@@ -1134,24 +1134,23 @@ func (s *Server) seoInactiveItemRoutes(ctx context.Context, restaurantID int) (u
 				redirects[path] = target
 				continue
 			}
-			// Coordination id: seo_item_no_snapshot_gone_v1 - the dish or the
-			// wine is gone and the route never published a snapshot, so the
-			// page has no content at all: seoSourceFromRow would invent a name
-			// out of the slug ("Cazuelita de gnoch") and serve an indexable
-			// 200 that is a soft 404 by construction. Answer 410 instead.
-			gone = append(gone, path)
-			continue
+			// Coordination id: seo_item_pages_never_gone_v1 (replaces
+			// seo_item_no_snapshot_gone_v1) - once a dish or wine page exists
+			// it is never removed, not even when the entity was deleted before
+			// the snapshots existed: the page stays live as "not available"
+			// with the name rebuilt from its slug, and that content is stored
+			// as its snapshot so it never depends on the deleted row again.
+			source = seoSourceFromRow(row)
+			firstSnapshots = append(firstSnapshots, source)
 		}
 		if row.entityType == seoItemTypeWine && source.menuPath == "" {
 			source.menuPath = "/vinos"
 		}
-		// The same dish published again under another page (same name or
-		// the same description): one page, the live one.
+		// The same dish published again under another page (same name): one
+		// page, the live one. Coordination id: seo_item_pages_never_gone_v1 -
+		// a shared description is not enough: two different dishes with the
+		// same text sent one dish page to another dish (hummus -> croqueton).
 		if target := liveByName[seoSlugKey(row.entityType, slugifySeoItem(source.name))]; target != "" && target != path {
-			redirects[path] = target
-			continue
-		}
-		if target := liveByDescription[seoDescriptionKey(row.entityType, source.description)]; target != "" && target != path {
 			redirects[path] = target
 			continue
 		}
