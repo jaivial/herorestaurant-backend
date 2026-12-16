@@ -17,13 +17,24 @@ type Client struct {
 	Cert CertificateInfo
 }
 
-// NewClient validates the config and loads the certificate.
+// NewClient validates the config and loads the certificate from
+// cfg.CertP12Path (single-issuer mode configured by environment).
 func NewClient(cfg Config) (*Client, error) {
 	if err := cfg.Validate(); err != nil {
 		return nil, err
 	}
 	cert, info, err := LoadClientCertificate(cfg.CertP12Path, cfg.CertPassword)
 	if err != nil {
+		return nil, err
+	}
+	return NewClientWithCertificate(cfg, cert, info)
+}
+
+// NewClientWithCertificate builds a client for a certificate already in
+// memory (a tenant's uploaded certificate or the collaborator's one). Only
+// the record fields of cfg are validated; CertP12Path is ignored.
+func NewClientWithCertificate(cfg Config, cert tls.Certificate, info CertificateInfo) (*Client, error) {
+	if err := cfg.ValidateRecordFields(); err != nil {
 		return nil, err
 	}
 	transport := &http.Transport{

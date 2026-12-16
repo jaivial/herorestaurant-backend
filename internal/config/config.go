@@ -89,6 +89,10 @@ type Config struct {
 	// Stripe account, onboarding snapshot). Separate from VaultToken so a
 	// dump of the DB plus the older key reveals nothing.
 	BackofficeVaultKey string
+	// VerifactuVaultKey seals the tenants' VERI*FACTU certificates (.p12 and
+	// password) at rest. Dedicated key: a DB dump plus any other key reveals
+	// no certificate. Coordination id: verifactu_multitenant_v1
+	VerifactuVaultKey string
 	// Platform Stripe account (Connect). Tenants never hold Stripe keys.
 	StripePlatformSecretKey     string
 	StripeConnectWebhookSecret  string
@@ -200,6 +204,7 @@ func Load() Config {
 		VaultKey:                     strings.TrimSpace(os.Getenv("VAULT_KEY")),
 		BearerTokenKey:               strings.TrimSpace(os.Getenv("BEARER_TOKEN_KEY")),
 		BackofficeVaultKey:           strings.TrimSpace(os.Getenv("BACKOFFICE_VAULT_KEY")),
+		VerifactuVaultKey:            strings.TrimSpace(os.Getenv("VERIFACTU_VAULT_KEY")),
 		StripePlatformSecretKey:      strings.TrimSpace(getenvFirst([]string{"STRIPE_PLATFORM_SECRET_KEY", "STRIPE_RESTRICTED_KEY"}, "")),
 		StripeConnectWebhookSecret:   strings.TrimSpace(os.Getenv("STRIPE_CONNECT_WEBHOOK_SECRET")),
 		StripePlatformFeePercent:     getenvFloat("STRIPE_PLATFORM_FEE_PERCENT", 0, 0, 30),

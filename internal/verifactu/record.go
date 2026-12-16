@@ -133,3 +133,45 @@ func QRURL(base string, r AltaRecord) string {
 	q.Set("importe", FormatCents(r.TotalCents()))
 	return base + "?" + q.Encode()
 }
+
+// TestAltaRecord is the restaurant-like simplified invoice (10.00 + 10 % IVA)
+// used to probe the AEAT test environment.
+func TestAltaRecord(issuer Party, number string, previous PreviousRecord, now time.Time) AltaRecord {
+	return NewAltaRecord(AltaRecord{
+		IssuerNIF:   issuer.NIF,
+		IssuerName:  issuer.Name,
+		Number:      number,
+		IssueDate:   now.In(madrid),
+		InvoiceType: InvoiceTypeSimplified,
+		Description: "Prueba VERI*FACTU entorno de pruebas (consumo en restaurante)",
+		Lines:       []TaxLine{{RateBasisPoints: 1000, BaseCents: 1000, TaxCents: 100}},
+		Previous:    previous,
+	}, now)
+}
+
+// AsPrevious returns the RegistroAnterior block that chains to this record.
+func (r AltaRecord) AsPrevious() PreviousRecord {
+	return PreviousRecord{IssuerNIF: r.IssuerNIF, Number: r.Number, IssueDate: r.IssueDate, Huella: r.Huella}
+}
+
+// LineFor returns the AEAT answer line for a record number and whether the
+// record was accepted (Correcto or AceptadoConErrores).
+func (res Response) LineFor(number string) (ResponseLine, bool) {
+	for _, l := range res.Lines {
+		if l.Number == number {
+			return l, l.Status == "Correcto" || l.Status == "AceptadoConErrores"
+		}
+	}
+	return ResponseLine{}, false
+}
+
+// TenantTestNumber is the NumSerieFactura of a tenant test record. It carries
+// the start of the installation number so two installations of the same
+// issuer never collide on IDFactura (issuer + number + date).
+func TenantTestNumber(installationNumber string, seq int, now time.Time) string {
+	prefix := strings.ToUpper(strings.ReplaceAll(installationNumber, "-", ""))
+	if len(prefix) > 8 {
+		prefix = prefix[:8]
+	}
+	return fmt.Sprintf("PRUEBA-%s-%s-%04d", prefix, now.In(madrid).Format("20060102"), seq)
+}

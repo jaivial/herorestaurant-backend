@@ -37,6 +37,12 @@ func LoadClientCertificate(path, password string) (tls.Certificate, CertificateI
 	if err != nil {
 		return tls.Certificate{}, CertificateInfo{}, err
 	}
+	return ParseClientCertificate(raw, password)
+}
+
+// ParseClientCertificate is LoadClientCertificate for bytes already in memory
+// (a certificate uploaded by a tenant and decrypted from the database).
+func ParseClientCertificate(raw []byte, password string) (tls.Certificate, CertificateInfo, error) {
 	key, leaf, chain, err := pkcs12.DecodeChain(raw, password)
 	if err != nil {
 		return tls.Certificate{}, CertificateInfo{}, fmt.Errorf("decode PKCS#12 (wrong password or unsupported file; re-export it as .p12 with private key): %w", err)
@@ -66,6 +72,42 @@ func describeCertificate(c *x509.Certificate) CertificateInfo {
 	}
 	info.SealLikely = info.HolderNIF == "" && info.EntityNIF != ""
 	return info
+}
+
+// CheckFor reports why this certificate cannot submit records for issuerNIF:
+// it must be valid now and belong to the issuer itself (personal or seal
+// certificate, SERIALNUMBER / organizationIdentifier) or to its legal
+// representative (representative certificates carry the represented
+// entity's NIF in organizationIdentifier). nil means it can be used.
+func (info CertificateInfo) CheckFor(issuerNIF string, now time.Time) error {
+	issuerNIF = NormalizeNIF(issuerNIF)
+	switch {
+	case now.Before(info.NotBefore):
+		return fmt.Errorf("el certificado no es válido hasta el %s", info.NotBefore.Format(time.DateOnly))
+	case now.After(info.NotAfter):
+		return fmt.Errorf("el certificado caducó el %s", info.NotAfter.Format(time.DateOnly))
+	case issuerNIF == "":
+		return fmt.Errorf("falta el NIF del emisor")
+	case issuerNIF != NormalizeNIF(info.HolderNIF) && issuerNIF != NormalizeNIF(info.EntityNIF):
+		return fmt.Errorf("el certificado no es del emisor %s ni de su representante (titular %s, entidad %s)", issuerNIF, orDash(info.HolderNIF), orDash(info.EntityNIF))
+	}
+	return nil
+}
+
+// NormalizeNIF upper-cases and strips spaces, dashes and an "ES" VAT prefix.
+func NormalizeNIF(nif string) string {
+	nif = strings.ToUpper(strings.NewReplacer(" ", "", "-", "", ".", "").Replace(nif))
+	if len(nif) == 11 && strings.HasPrefix(nif, "ES") {
+		nif = nif[2:]
+	}
+	return nif
+}
+
+func orDash(s string) string {
+	if s == "" {
+		return "-"
+	}
+	return s
 }
 
 // stripIDPrefix turns "IDCES-12345678Z" / "VATES-B12345678" into the bare NIF.

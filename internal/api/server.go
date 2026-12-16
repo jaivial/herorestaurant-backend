@@ -912,6 +912,15 @@ func (s *Server) Routes() http.Handler {
 		r.With(s.requireBOSession, rootOnlyGate).Get("/config/stripe-connect/delete-precheck", s.handleBOStripeConnectDeletePrecheck)
 		r.With(s.requireBOSession, rootOnlyGate).Get("/config/stripe-connect/ws", s.handleBOStripeConnectWS)
 
+		// Coordination id: verifactu_multitenant_v1 - VERI*FACTU per tenant
+		// (own certificate or social collaborator), root only, active restaurant.
+		r.With(s.requireBOSession, rootOnlyGate).Get("/verifactu/config", s.handleBOVerifactuConfigGet)
+		r.With(s.requireBOSession, rootOnlyGate).Put("/verifactu/config", s.handleBOVerifactuConfigPut)
+		r.With(s.requireBOSession, rootOnlyGate).Post("/verifactu/certificate", s.handleBOVerifactuCertificateUpload)
+		r.With(s.requireBOSession, rootOnlyGate).Post("/verifactu/collaborator-authorization", s.handleBOVerifactuAuthorizationCreate)
+		r.With(s.requireBOSession, rootOnlyGate).Delete("/verifactu/collaborator-authorization", s.handleBOVerifactuAuthorizationRevoke)
+		r.With(s.requireBOSession, rootOnlyGate).Post("/verifactu/test-send", s.handleBOVerifactuTestSend)
+
 		// Legal pages CMS (aviso-legal, booking-policies, proteccion-datos).
 		// The editor lives on /app/config (Configuracion page), which the
 		// backoffice navigation maps to the `reservas` section (sectionForPath in
@@ -1178,6 +1187,10 @@ func (s *Server) Routes() http.Handler {
 	r.Post("/stripe/webhook", s.handleStripeWebhook)
 	// Coordination id: stripe_connect_multitenant_v1 - one webhook for every tenant.
 	r.Post("/stripe/connect-webhook", s.handleStripeConnectWebhook)
+
+	// Coordination id: verifactu_multitenant_v1.declaracion - producer's
+	// responsible declaration, readable from the system by anyone.
+	r.Get("/verifactu/declaracion-responsable", s.handleVerifactuDeclaration)
 	// Coordination id: gift_cards_v1.internal
 	s.mountGiftCardsInternal(r)
 
