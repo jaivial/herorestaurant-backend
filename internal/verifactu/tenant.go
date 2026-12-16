@@ -64,7 +64,6 @@ type Platform struct {
 	System           SystemInfo // InstallationNumber and IndicadorMultiplesOT are set per tenant
 	CollaboratorNIF  string
 	CollaboratorCert string // path to the .p12, outside the repository
-	CollaboratorPass string `json:"-"`
 	CollaboratorSeal bool
 	Declaration      DeclarationInfo
 }
@@ -93,11 +92,6 @@ func LoadPlatformFromEnv() (Platform, error) {
 		}
 		p.Timeout = d
 	}
-	pass, err := readSecret("VERIFACTU_COLABORADOR_CERT_P12_PASSWORD", "VERIFACTU_COLABORADOR_CERT_P12_PASSWORD_FILE")
-	if err != nil {
-		return p, err
-	}
-	p.CollaboratorPass = pass
 	cfg := Config{Env: p.Env}
 	if err := cfg.resolveEndpoint(); err != nil {
 		return p, err
@@ -106,9 +100,12 @@ func LoadPlatformFromEnv() (Platform, error) {
 	return p, nil
 }
 
-// CollaboratorReady reports whether collaborator-mode sends are possible.
+// CollaboratorReady reports whether collaborator-mode sends are configured.
+// The password is only read when a send needs it, so public paths (the
+// declaration) never touch the secret.
 func (p Platform) CollaboratorReady() bool {
-	return p.CollaboratorCert != "" && p.CollaboratorPass != "" && looksLikeNIF(p.CollaboratorNIF)
+	hasPass := strings.TrimSpace(os.Getenv("VERIFACTU_COLABORADOR_CERT_P12_PASSWORD_FILE")) != "" || os.Getenv("VERIFACTU_COLABORADOR_CERT_P12_PASSWORD") != ""
+	return p.CollaboratorCert != "" && hasPass && looksLikeNIF(p.CollaboratorNIF)
 }
 
 // Tenant is one issuer (obligado a expedir) using the system.
@@ -185,7 +182,11 @@ func (p Platform) TenantSubmission(t Tenant, multipleOT bool, client *ClientCert
 		if !p.CollaboratorReady() {
 			return Submission{}, ErrCollaboratorNotConfigured
 		}
-		if cert, info, err = LoadClientCertificate(p.CollaboratorCert, p.CollaboratorPass); err != nil {
+		pass, err := readSecret("VERIFACTU_COLABORADOR_CERT_P12_PASSWORD", "VERIFACTU_COLABORADOR_CERT_P12_PASSWORD_FILE")
+		if err != nil {
+			return Submission{}, fmt.Errorf("certificado de colaborador: %w", err)
+		}
+		if cert, info, err = LoadClientCertificate(p.CollaboratorCert, pass); err != nil {
 			return Submission{}, fmt.Errorf("certificado de colaborador: %w", err)
 		}
 		if err := info.CheckFor(p.CollaboratorNIF, now); err != nil {

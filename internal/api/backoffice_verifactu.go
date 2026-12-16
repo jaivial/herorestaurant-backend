@@ -550,11 +550,9 @@ func (s *Server) handleBOVerifactuTestSend(w http.ResponseWriter, r *http.Reques
 	var req struct {
 		DryRun bool `json:"dryRun"`
 	}
-	if r.ContentLength != 0 {
-		if err := readJSONBody(r, &req); err != nil {
-			boJSONError(w, http.StatusBadRequest, "JSON no válido")
-			return
-		}
+	if err := readJSONBody(r, &req); err != nil && !errors.Is(err, io.EOF) {
+		boJSONError(w, http.StatusBadRequest, "JSON no válido")
+		return
 	}
 	ctx := r.Context()
 	plan, status, err := s.planVerifactuSend(ctx, a, req.DryRun)
