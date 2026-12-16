@@ -33,3 +33,13 @@ func allowBOLoginAttempt(ip, identifier string) bool {
 	idOK := boLoginLimiter.allow("id:"+identifier, boLoginMaxPerIdentifier, boLoginWindow)
 	return ipOK && idOK
 }
+
+// Anonymous JS error reports (POST /api/admin/errors): per-IP cap and body
+// size limit. Coordination id: bo_error_report_guard_v1
+var boErrorReportLimiter fixedWindowLimiter
+
+const (
+	boErrorReportMaxPerIP = 30
+	boErrorReportWindow   = 5 * time.Minute
+	boErrorReportMaxBody  = 64 << 10
+)

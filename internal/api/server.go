@@ -1008,7 +1008,7 @@ func (s *Server) Routes() http.Handler {
 		r.With(s.requireBOSession, ajustesGate).Post("/site-builder/domains/provision", s.handleRegistrarProvision)
 		// Instatic website-generator instance management (ensure/seed/publish/status)
 		r.With(s.requireBOSession, ajustesGate).Group(func(r chi.Router) {
-			s.instatic.RegisterInstaticRoutes(r)
+			s.instatic.RegisterInstaticRoutes(r, s.requireBOActiveRestaurantParam("restaurantId"))
 		})
 		r.With(s.requireBOSession, ajustesGate).Get("/domains/search", s.handleBOPremiumDomainsSearch)
 		r.With(s.requireBOSession, ajustesGate).Post("/domains/quote", s.handleBOPremiumDomainsQuote)
