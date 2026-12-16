@@ -23,6 +23,10 @@ func BuildRegFactuEnvelope(taxpayer Party, sys SystemInfo, records []AltaRecord)
 	b.WriteString(`<sum:Cabecera><sum1:ObligadoEmision>`)
 	el(&b, "NombreRazon", taxpayer.Name)
 	el(&b, "NIF", taxpayer.NIF)
+	// Cabecera.Representante is deliberately omitted: it is only for an
+	// adviser who generates the records, never the software company. The
+	// submitter (tenant or social collaborator) is identified by the TLS
+	// certificate (verifactu_multitenant_v1).
 	b.WriteString(`</sum1:ObligadoEmision></sum:Cabecera>`)
 	for _, r := range records {
 		b.WriteString(`<sum:RegistroFactura><sum1:RegistroAlta>`)

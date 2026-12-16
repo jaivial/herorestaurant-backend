@@ -88,19 +88,7 @@ func LoadConfigFromEnv() (Config, error) {
 			Name: strings.TrimSpace(os.Getenv("VERIFACTU_OBLIGADO_NOMBRE")),
 			NIF:  strings.ToUpper(strings.TrimSpace(os.Getenv("VERIFACTU_OBLIGADO_NIF"))),
 		},
-		System: SystemInfo{
-			Producer: Party{
-				Name: strings.TrimSpace(os.Getenv("VERIFACTU_SIF_PRODUCTOR_NOMBRE")),
-				NIF:  strings.ToUpper(strings.TrimSpace(os.Getenv("VERIFACTU_SIF_PRODUCTOR_NIF"))),
-			},
-			SystemName:         envOr("VERIFACTU_SIF_NOMBRE", "HeroRestaurant TPV"),
-			SystemID:           strings.ToUpper(envOr("VERIFACTU_SIF_ID", "HR")),
-			Version:            envOr("VERIFACTU_SIF_VERSION", "1.0"),
-			InstallationNumber: envOr("VERIFACTU_SIF_NUM_INSTALACION", "1"),
-			OnlyVerifactu:      envBool("VERIFACTU_SIF_SOLO_VERIFACTU", true),
-			MultiTaxpayer:      envBool("VERIFACTU_SIF_MULTI_OT", false),
-			MultipleTaxpayers:  envBool("VERIFACTU_SIF_INDICADOR_MULTIPLES_OT", false),
-		},
+		System:  systemFromEnv(false),
 		Timeout: 30 * time.Second,
 	}
 	if raw := strings.TrimSpace(os.Getenv("VERIFACTU_TIMEOUT")); raw != "" {
@@ -121,7 +109,29 @@ func LoadConfigFromEnv() (Config, error) {
 		return cfg, err
 	}
 	cfg.CertPassword = password
+	return cfg, cfg.resolveEndpoint()
+}
 
+// systemFromEnv reads the SistemaInformatico block (VERIFACTU_SIF_*).
+func systemFromEnv(defaultMultiOT bool) SystemInfo {
+	return SystemInfo{
+		Producer: Party{
+			Name: strings.TrimSpace(os.Getenv("VERIFACTU_SIF_PRODUCTOR_NOMBRE")),
+			NIF:  strings.ToUpper(strings.TrimSpace(os.Getenv("VERIFACTU_SIF_PRODUCTOR_NIF"))),
+		},
+		SystemName:         envOr("VERIFACTU_SIF_NOMBRE", "HeroRestaurant TPV"),
+		SystemID:           strings.ToUpper(envOr("VERIFACTU_SIF_ID", "HR")),
+		Version:            envOr("VERIFACTU_SIF_VERSION", "1.0"),
+		InstallationNumber: envOr("VERIFACTU_SIF_NUM_INSTALACION", "1"),
+		OnlyVerifactu:      envBool("VERIFACTU_SIF_SOLO_VERIFACTU", true),
+		MultiTaxpayer:      envBool("VERIFACTU_SIF_MULTI_OT", defaultMultiOT),
+		MultipleTaxpayers:  envBool("VERIFACTU_SIF_INDICADOR_MULTIPLES_OT", false),
+	}
+}
+
+// resolveEndpoint normalises Env and fills EndpointURL (unless overridden)
+// and QRBaseURL for the environment and certificate kind.
+func (cfg *Config) resolveEndpoint() error {
 	switch cfg.Env {
 	case EnvTest, "pruebas", "sandbox", "pre":
 		cfg.Env = EnvTest
@@ -136,9 +146,9 @@ func LoadConfigFromEnv() (Config, error) {
 			cfg.EndpointURL = pick(cfg.SealCert, EndpointProductionSeal, EndpointProduction)
 		}
 	default:
-		return cfg, fmt.Errorf("VERIFACTU_ENV must be test or production, got %q", cfg.Env)
+		return fmt.Errorf("VERIFACTU_ENV must be test or production, got %q", cfg.Env)
 	}
-	return cfg, nil
+	return nil
 }
 
 // Validate reports every missing or malformed setting at once so a first
@@ -155,17 +165,33 @@ func (c Config) Validate() error {
 	if c.CertPassword == "" {
 		problems = append(problems, "certificate password missing (VERIFACTU_CERT_P12_PASSWORD or VERIFACTU_CERT_P12_PASSWORD_FILE)")
 	}
+	if err := c.ValidateRecordFields(); err != nil {
+		problems = append(problems, err.Error())
+	}
+	if len(problems) > 0 {
+		return errors.New(strings.Join(problems, "; "))
+	}
+	return nil
+}
+
+// ValidateRecordFields checks what goes into every record (issuer, producer,
+// system id), independent of where the certificate comes from.
+func (c Config) ValidateRecordFields() error {
+	var problems []string
 	if c.Taxpayer.Name == "" {
-		problems = append(problems, "VERIFACTU_OBLIGADO_NOMBRE is empty")
+		problems = append(problems, "issuer name is empty (VERIFACTU_OBLIGADO_NOMBRE or the tenant's razon social)")
 	}
 	if !looksLikeNIF(c.Taxpayer.NIF) {
-		problems = append(problems, "VERIFACTU_OBLIGADO_NIF is empty or not a 9-character NIF")
+		problems = append(problems, "issuer NIF is empty or not a 9-character NIF (VERIFACTU_OBLIGADO_NIF or the tenant's NIF)")
 	}
 	if c.System.Producer.Name == "" || !looksLikeNIF(c.System.Producer.NIF) {
 		problems = append(problems, "software producer name/NIF missing (VERIFACTU_SIF_PRODUCTOR_NOMBRE / VERIFACTU_SIF_PRODUCTOR_NIF, defaults to the taxpayer)")
 	}
 	if len(c.System.SystemID) != 2 {
 		problems = append(problems, "VERIFACTU_SIF_ID must be exactly 2 characters")
+	}
+	if n := len(c.System.InstallationNumber); n == 0 || n > 100 {
+		problems = append(problems, "NumeroInstalacion must have 1 to 100 characters")
 	}
 	if len(problems) > 0 {
 		return errors.New(strings.Join(problems, "; "))

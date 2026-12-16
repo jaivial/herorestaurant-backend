@@ -8,6 +8,20 @@
 //	go run ./cmd/verifactu-sandbox dry-run    # print the SOAP request, no network
 //	go run ./cmd/verifactu-sandbox send-test  # send one F2 test invoice to AEAT pruebas
 //
+// Multi-tenant path (verifactu_multitenant_v1), the same code the backoffice
+// uses for each tenant: the certificate file is read as if the tenant had
+// uploaded it, the tenant gets its own NumeroInstalacion (UUID kept in
+// tenant-state.json) and its own hash chain.
+//
+//	go run ./cmd/verifactu-sandbox tenant-check      # mode + certificate/authorisation, no network
+//	go run ./cmd/verifactu-sandbox tenant-dry-run    # print the tenant SOAP request, no network
+//	go run ./cmd/verifactu-sandbox tenant-send-test  # send one F2 test invoice for the tenant
+//
+// VERIFACTU_TENANT_MODE=client_certificate (default) or social_collaborator;
+// the collaborator mode reads the signed authorisation (JSON) from
+// VERIFACTU_TENANT_AUTHORIZATION_FILE and the company certificate from
+// VERIFACTU_COLABORADOR_CERT_P12_PATH / _PASSWORD_FILE.
+//
 // Settings come from the process environment, plus VERIFACTU_ENV_FILE
 // (default ~/.config/villacarmen/verifactu/verifactu.env). See
 // docs/VERIFACTU-SANDBOX.md.
@@ -30,6 +44,8 @@ import (
 type sandboxState struct {
 	Counter  int                      `json:"counter"`
 	Previous verifactu.PreviousRecord `json:"previous"`
+	// InstallationNumber is only used by the tenant-* commands.
+	InstallationNumber string `json:"installationNumber,omitempty"`
 }
 
 func main() {
@@ -48,6 +64,11 @@ func main() {
 			fail("read %s: %v", envFile, err)
 		}
 		fmt.Println("env file:", envFile)
+	}
+
+	if strings.HasPrefix(cmd, "tenant-") {
+		runTenant(cmd, configDir)
+		return
 	}
 
 	cfg, err := verifactu.LoadConfigFromEnv()
@@ -85,32 +106,34 @@ func main() {
 		record := testRecord(cfg, state)
 		ctx, cancel := context.WithTimeout(context.Background(), cfg.Timeout+5*time.Second)
 		defer cancel()
-		fmt.Println("sending", record.Number, "total", verifactu.FormatCents(record.TotalCents()), "EUR ...")
-		res, raw, err := client.SendAlta(ctx, []verifactu.AltaRecord{record})
-		if err != nil {
-			if os.Getenv("VERIFACTU_DEBUG") != "" && len(raw) > 0 {
-				fmt.Println(string(raw))
-			}
-			fail("%v", err)
-		}
-		fmt.Println("EstadoEnvio:", res.Status, "CSV:", res.CSV, "TiempoEsperaEnvio:", res.WaitSeconds, "s")
-		accepted := false
-		for _, l := range res.Lines {
-			fmt.Printf("  %s -> %s %s %s\n", l.Number, l.Status, l.ErrorCode, l.ErrorMessage)
-			if l.Number == record.Number && (l.Status == "Correcto" || l.Status == "AceptadoConErrores") {
-				accepted = true
-			}
-		}
-		fmt.Println("QR:", verifactu.QRURL(cfg.QRBaseURL, record))
-		if !accepted {
-			fail("AEAT did not accept the record")
-		}
+		sendAndReport(ctx, client, cfg, record)
 		state.Counter++
-		state.Previous = verifactu.PreviousRecord{IssuerNIF: record.IssuerNIF, Number: record.Number, IssueDate: record.IssueDate, Huella: record.Huella}
+		state.Previous = record.AsPrevious()
 		saveState(statePath, state)
 		fmt.Println("OK: record accepted by the AEAT test environment; chain saved to", statePath)
 	default:
 		usage()
+	}
+}
+
+// sendAndReport sends one record, prints the AEAT answer and exits unless
+// the record was accepted.
+func sendAndReport(ctx context.Context, client *verifactu.Client, cfg verifactu.Config, record verifactu.AltaRecord) {
+	fmt.Println("sending", record.Number, "total", verifactu.FormatCents(record.TotalCents()), "EUR ...")
+	res, raw, err := client.SendAlta(ctx, []verifactu.AltaRecord{record})
+	if err != nil {
+		if os.Getenv("VERIFACTU_DEBUG") != "" && len(raw) > 0 {
+			fmt.Println(string(raw))
+		}
+		fail("%v", err)
+	}
+	fmt.Println("EstadoEnvio:", res.Status, "CSV:", res.CSV, "TiempoEsperaEnvio:", res.WaitSeconds, "s")
+	for _, l := range res.Lines {
+		fmt.Printf("  %s -> EstadoRegistro %s %s %s\n", l.Number, l.Status, l.ErrorCode, l.ErrorMessage)
+	}
+	fmt.Println("QR:", verifactu.QRURL(cfg.QRBaseURL, record))
+	if _, accepted := res.LineFor(record.Number); !accepted {
+		fail("AEAT did not accept the record")
 	}
 }
 
@@ -121,16 +144,8 @@ func testRecord(cfg verifactu.Config, state sandboxState) verifactu.AltaRecord {
 	if serie == "" {
 		serie = "PRUEBA"
 	}
-	return verifactu.NewAltaRecord(verifactu.AltaRecord{
-		IssuerNIF:   cfg.Taxpayer.NIF,
-		IssuerName:  cfg.Taxpayer.Name,
-		Number:      fmt.Sprintf("%s-%s-%04d", serie, now.Format("20060102"), state.Counter+1),
-		IssueDate:   now,
-		InvoiceType: verifactu.InvoiceTypeSimplified,
-		Description: "Prueba VERI*FACTU entorno de pruebas (consumo en restaurante)",
-		Lines:       []verifactu.TaxLine{{RateBasisPoints: 1000, BaseCents: 1000, TaxCents: 100}},
-		Previous:    state.Previous,
-	}, now)
+	number := fmt.Sprintf("%s-%s-%04d", serie, now.Format("20060102"), state.Counter+1)
+	return verifactu.TestAltaRecord(cfg.Taxpayer, number, state.Previous, now)
 }
 
 func mustClient(cfg verifactu.Config) *verifactu.Client {
@@ -197,7 +212,7 @@ func saveState(path string, s sandboxState) {
 }
 
 func usage() {
-	fmt.Fprintln(os.Stderr, "usage: verifactu-sandbox check|dry-run|send-test")
+	fmt.Fprintln(os.Stderr, "usage: verifactu-sandbox check|dry-run|send-test|tenant-check|tenant-dry-run|tenant-send-test")
 	os.Exit(2)
 }
 
