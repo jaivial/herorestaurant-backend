@@ -727,11 +727,19 @@ func boSessionCookieSecure(r *http.Request) bool {
 // handleAdminErrorReport logs JS errors reported by the backoffice ErrorBoundary.
 // This endpoint intentionally does NOT require a valid session — errors can occur
 // before or during authentication failures. It is fire-and-forget from the client.
+// Coordination id: bo_error_report_guard_v1 - being anonymous, it caps the body,
+// rate-limits per IP and logs every field quoted and truncated, so a caller can
+// neither flood the log nor forge log lines (CR/LF/control chars are escaped).
 func (s *Server) handleAdminErrorReport(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost {
 		httpx.WriteError(w, http.StatusMethodNotAllowed, "Method not allowed")
 		return
 	}
+	if !boErrorReportLimiter.allow(clientIP(r), boErrorReportMaxPerIP, boErrorReportWindow) {
+		httpx.WriteJSON(w, http.StatusTooManyRequests, map[string]bool{"success": false})
+		return
+	}
+	r.Body = http.MaxBytesReader(w, r.Body, boErrorReportMaxBody)
 
 	var payload struct {
 		Message        string `json:"message"`
@@ -745,19 +753,19 @@ func (s *Server) handleAdminErrorReport(w http.ResponseWriter, r *http.Request) 
 	}
 
 	if err := readJSONBody(r, &payload); err != nil {
-		// Still return 200 so the client doesn't retry; log raw body.
-		log.Printf("[handleAdminErrorReport] failed to decode body: %v", err)
+		// Still return 200 so the client doesn't retry.
+		log.Printf("[handleAdminErrorReport] failed to decode body: %q", truncateRunes(err.Error(), 200))
 		httpx.WriteJSON(w, http.StatusOK, map[string]bool{"success": true})
 		return
 	}
 
 	// Log the error with structured fields for server-side log aggregation.
-	log.Printf("[JS_ERROR] page=%s name=%s message=%s url=%s timestamp=%s",
-		payload.Page,
-		payload.Name,
-		payload.Message,
-		payload.URL,
-		payload.Timestamp,
+	log.Printf("[JS_ERROR] page=%q name=%q message=%q url=%q timestamp=%q",
+		truncateRunes(payload.Page, 120),
+		truncateRunes(payload.Name, 120),
+		truncateRunes(payload.Message, 500),
+		truncateRunes(payload.URL, 300),
+		truncateRunes(payload.Timestamp, 40),
 	)
 
 	// In production, forward to a log aggregator (e.g., Sentry, Datadog) here.

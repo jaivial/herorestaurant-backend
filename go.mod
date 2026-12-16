@@ -1,6 +1,6 @@
 module preactvillacarmen
 
-go 1.26
+go 1.26.0
 
 require (
 	github.com/AfterShip/email-verifier v1.5.0
@@ -20,6 +20,7 @@ require (
 	github.com/xuri/excelize/v2 v2.9.1
 	golang.org/x/crypto v0.55.0
 	modernc.org/sqlite v1.57.0
+	software.sslmate.com/src/go-pkcs12 v0.8.0
 )
 
 require (

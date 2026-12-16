@@ -532,9 +532,12 @@ func (m *instaticManager) sweep() {
 	}
 }
 
-// RegisterInstaticRoutes wires the instatic manager's HTTP endpoints.
-func (m *instaticManager) RegisterInstaticRoutes(r chi.Router) {
+// RegisterInstaticRoutes wires the instatic manager's HTTP endpoints. scope
+// wraps each endpoint after routing (so {restaurantId} is resolved) and must
+// reject a restaurant the session does not own (bo_path_restaurant_scope_v1).
+func (m *instaticManager) RegisterInstaticRoutes(r chi.Router, scope func(http.Handler) http.Handler) {
 	r.Route("/instatic", func(r chi.Router) {
+		r = r.With(scope)
 		r.Get("/status/{restaurantId}", m.handleStatus)
 		r.Post("/ensure/{restaurantId}", m.handleEnsure)
 		r.Post("/seed/{restaurantId}", m.handleSeed)

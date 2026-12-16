@@ -51,6 +51,9 @@ var boAppVersion04Modules = map[string]bool{
 	boSectionAnuncios:     true,
 	boSectionQR:           true,
 	boSectionEstadisticas: true,
+	// Coordination id: bo_gift_cards_acl_v1 - the backoffice shows both pages on 0.4.
+	boSectionTarjetasRegalo: true,
+	boSectionLectorQR:       true,
 }
 
 // boAppVersion04Capabilities is the capability whitelist of boAppVersion04:
