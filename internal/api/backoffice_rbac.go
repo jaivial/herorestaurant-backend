@@ -3,9 +3,13 @@ package api
 import (
 	"context"
 	"database/sql"
+	"log"
 	"net/http"
 	"sort"
+	"strconv"
 	"strings"
+
+	"github.com/go-chi/chi/v5"
 
 	"preactvillacarmen/internal/httpx"
 )
@@ -29,55 +33,66 @@ const (
 	boSectionCampanas     = "campanas"
 	boSectionAnuncios     = "anuncios"
 	boSectionQR           = "qr"
+	// Coordination id: bo_gift_cards_acl_v1 - mirrors the backoffice sections
+	// tarjetas_regalo / lector_qr (lib/rbac.ts) so the gift-card routes get the
+	// same role + app-version gate as the pages.
+	boSectionTarjetasRegalo = "tarjetas_regalo"
+	boSectionLectorQR       = "lector_qr"
 )
 
 var defaultRolePermissions = map[string]map[string]bool{
 	"root": {
-		boSectionReservas:     true,
-		boSectionMenus:        true,
-		boSectionAjustes:      true,
-		boSectionMiembros:     true,
-		boSectionFichaje:      true,
-		boSectionHorarios:     true,
-		boSectionFacturas:     true,
-		boSectionReportes:     true,
-		boSectionEstadoCuenta: true,
-		boSectionWebsite:      true,
-		boSectionStock:        true,
-		boSectionPOS:          true,
-		boSectionEstadisticas: true,
-		boSectionPlataforma:   true,
-		boSectionCampanas:     true,
-		boSectionAnuncios:     true,
-		boSectionQR:           true,
-		boSectionComida:       true,
+		boSectionReservas:       true,
+		boSectionMenus:          true,
+		boSectionAjustes:        true,
+		boSectionMiembros:       true,
+		boSectionFichaje:        true,
+		boSectionHorarios:       true,
+		boSectionFacturas:       true,
+		boSectionReportes:       true,
+		boSectionEstadoCuenta:   true,
+		boSectionWebsite:        true,
+		boSectionStock:          true,
+		boSectionPOS:            true,
+		boSectionEstadisticas:   true,
+		boSectionPlataforma:     true,
+		boSectionCampanas:       true,
+		boSectionAnuncios:       true,
+		boSectionQR:             true,
+		boSectionComida:         true,
+		boSectionTarjetasRegalo: true,
+		boSectionLectorQR:       true,
 	},
 	"admin": {
-		boSectionReservas:     true,
-		boSectionMenus:        true,
-		boSectionAjustes:      true,
-		boSectionMiembros:     true,
-		boSectionFichaje:      true,
-		boSectionHorarios:     true,
-		boSectionFacturas:     true,
-		boSectionReportes:     true,
-		boSectionEstadoCuenta: true,
-		boSectionWebsite:      true,
-		boSectionStock:        true,
-		boSectionPOS:          true,
-		boSectionEstadisticas: true,
-		boSectionCampanas:     true,
-		boSectionAnuncios:     true,
-		boSectionQR:           true,
-		boSectionComida:       true,
+		boSectionReservas:       true,
+		boSectionMenus:          true,
+		boSectionAjustes:        true,
+		boSectionMiembros:       true,
+		boSectionFichaje:        true,
+		boSectionHorarios:       true,
+		boSectionFacturas:       true,
+		boSectionReportes:       true,
+		boSectionEstadoCuenta:   true,
+		boSectionWebsite:        true,
+		boSectionStock:          true,
+		boSectionPOS:            true,
+		boSectionEstadisticas:   true,
+		boSectionCampanas:       true,
+		boSectionAnuncios:       true,
+		boSectionQR:             true,
+		boSectionComida:         true,
+		boSectionTarjetasRegalo: true,
+		boSectionLectorQR:       true,
 	},
 	"metre": {
-		boSectionReservas:     true,
-		boSectionMenus:        true,
-		boSectionFichaje:      true,
-		boSectionFacturas:     true,
-		boSectionEstadoCuenta: true,
-		boSectionComida:       true,
+		boSectionReservas:       true,
+		boSectionMenus:          true,
+		boSectionFichaje:        true,
+		boSectionFacturas:       true,
+		boSectionEstadoCuenta:   true,
+		boSectionComida:         true,
+		boSectionTarjetasRegalo: true,
+		boSectionLectorQR:       true,
 	},
 	"jefe_cocina": {
 		boSectionReservas: true,
@@ -203,6 +218,10 @@ func normalizeBOSection(section string) string {
 		return boSectionAnuncios
 	case boSectionQR:
 		return boSectionQR
+	case boSectionTarjetasRegalo:
+		return boSectionTarjetasRegalo
+	case boSectionLectorQR:
+		return boSectionLectorQR
 	default:
 		return ""
 	}
@@ -441,30 +460,67 @@ func (s *Server) boAuthCanAccessSection(ctx context.Context, a boAuth, section s
 }
 
 func (s *Server) requireBOSection(section string) func(http.Handler) http.Handler {
-	normalized := normalizeBOSection(section)
+	return s.requireBOAnySection(section)
+}
+
+// requireBOAnySection passes when the session may use at least one of the
+// sections (same role + app-version policy as requireBOSection).
+func (s *Server) requireBOAnySection(sections ...string) func(http.Handler) http.Handler {
+	normalized := make([]string, 0, len(sections))
+	for _, section := range sections {
+		normalized = append(normalized, normalizeBOSection(section))
+	}
 	return func(next http.Handler) http.Handler {
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			if normalized == "" {
-				httpx.WriteError(w, http.StatusInternalServerError, "Invalid RBAC section")
-				return
-			}
-
 			a, ok := boAuthFromContext(r.Context())
 			if !ok {
 				httpx.WriteError(w, http.StatusUnauthorized, "Unauthorized")
 				return
 			}
 
-			allowed, err := s.boAuthCanAccessSection(r.Context(), a, normalized)
-			if err != nil {
-				httpx.WriteError(w, http.StatusInternalServerError, "Error validating permissions")
+			for _, section := range normalized {
+				if section == "" {
+					httpx.WriteError(w, http.StatusInternalServerError, "Invalid RBAC section")
+					return
+				}
+				allowed, err := s.boAuthCanAccessSection(r.Context(), a, section)
+				if err != nil {
+					httpx.WriteError(w, http.StatusInternalServerError, "Error validating permissions")
+					return
+				}
+				if allowed {
+					next.ServeHTTP(w, r)
+					return
+				}
+			}
+			httpx.WriteError(w, http.StatusForbidden, "Forbidden")
+		})
+	}
+}
+
+// requireBOActiveRestaurantParam rejects routes whose {param} restaurant id is
+// not the session's active restaurant (superadmins excepted), closing IDOR on
+// endpoints that take the tenant from the path. Must wrap the endpoint itself
+// (r.With(...).Get) so chi has already resolved the URL param.
+// Coordination id: bo_path_restaurant_scope_v1
+func (s *Server) requireBOActiveRestaurantParam(param string) func(http.Handler) http.Handler {
+	return func(next http.Handler) http.Handler {
+		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			a, ok := boAuthFromContext(r.Context())
+			if !ok {
+				httpx.WriteError(w, http.StatusUnauthorized, "Unauthorized")
 				return
 			}
-			if !allowed {
+			rid, err := strconv.Atoi(strings.TrimSpace(chi.URLParam(r, param)))
+			if err != nil || rid <= 0 {
+				httpx.WriteError(w, http.StatusBadRequest, "restaurantId invalido")
+				return
+			}
+			if rid != a.ActiveRestaurantID && !a.User.isSuperadmin {
+				log.Printf("[bo_path_restaurant_scope_v1] denied user=%d active=%d path_restaurant=%d path=%s", a.User.ID, a.ActiveRestaurantID, rid, r.URL.Path)
 				httpx.WriteError(w, http.StatusForbidden, "Forbidden")
 				return
 			}
-
 			next.ServeHTTP(w, r)
 		})
 	}
