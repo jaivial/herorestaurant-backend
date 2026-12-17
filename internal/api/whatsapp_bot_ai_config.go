@@ -30,7 +30,7 @@ const (
 	// default fallback. MiniMax-M4 is selectable per restaurant (primary or
 	// fallback) once the provider makes it available; nothing switches to it
 	// automatically. The global MINIMAX_API_KEY covers every tenant.
-	botDefaultPrimaryModel  = "minimax/MiniMax-M4"
+	botDefaultPrimaryModel  = "minimax/MiniMax-M3.1-Flash"
 	botDefaultFallbackModel = ""
 )
 
