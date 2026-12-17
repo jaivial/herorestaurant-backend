@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"os"
 	"strings"
 
 	"preactvillacarmen/internal/httpx"
@@ -22,6 +23,8 @@ import (
 const (
 	botProviderMiniMax = "minimax"
 	botProviderJev     = "jev"
+	botProviderZAI     = "zai"
+	botProviderOCGo    = "opencode-go"
 
 	// MiniMax M3.1 Flash stays the default primary model and there is no
 	// default fallback. MiniMax-M4 is selectable per restaurant (primary or
@@ -50,10 +53,35 @@ var botAIProviders = []botAIProvider{
 		ID: botProviderMiniMax, Label: "MiniMax (Coding Plan)", Wire: "anthropic",
 		Models: []string{"MiniMax-M3.1-Flash", "MiniMax-M4"},
 	},
+	{
+		ID: botProviderZAI, Label: "Z.AI (GLM Coding Plan)", Wire: "openai",
+		BaseURL: "https://api.z.ai/api/coding/paas/v4",
+		Models:  []string{"glm-5.3-flash"},
+	},
+	{
+		ID: botProviderOCGo, Label: "OpenCode Go", Wire: "openai",
+		BaseURL: "https://opencode.ai/zen/go/v1",
+		Models:  []string{"deepseek-v4.1-flash"},
+	},
+}
+
+// botDefaultProviderChain (wa_bot_provider_chain_v1) is always appended after
+// the restaurant's primary/fallback, so a provider outage or exhausted quota
+// on one subscription never leaves a customer without an answer.
+var botDefaultProviderChain = []string{
+	"minimax/MiniMax-M4",
+	"zai/glm-5.3-flash",
+	"opencode-go/deepseek-v4.1-flash",
+}
+
+// botProviderEnvKeys: global env keys used when a restaurant has no stored key.
+var botProviderEnvKeys = map[string][]string{
+	botProviderZAI:  {"ZAI_API_KEY", "ZAI_CODING_PLAN"},
+	botProviderOCGo: {"OPENCODE_GO_API_KEY", "OPENCODE_GO"},
 }
 
 // botKeyProviders are the providers whose API key can be configured.
-var botKeyProviders = []string{botProviderMiniMax, botProviderJev}
+var botKeyProviders = []string{botProviderMiniMax, botProviderZAI, botProviderOCGo, botProviderJev}
 
 func botFindProvider(id string) (botAIProvider, bool) {
 	for _, p := range botAIProviders {
@@ -109,6 +137,11 @@ func (s *Server) botProviderKey(ctx context.Context, restaurantID int, provider 
 	}
 	if provider == botProviderMiniMax {
 		return s.resolveMiniMaxKey(ctx, restaurantID)
+	}
+	for _, name := range botProviderEnvKeys[provider] {
+		if v := strings.TrimSpace(os.Getenv(name)); v != "" {
+			return v
+		}
 	}
 	return ""
 }
