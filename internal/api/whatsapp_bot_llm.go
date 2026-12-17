@@ -90,6 +90,18 @@ func botTransientProviderStatus(status int) bool {
 	return status == http.StatusTooManyRequests || status == 529 || status >= 500
 }
 
+// botProviderQuotaExhausted reports a 429 caused by a spent plan quota
+// (e.g. MiniMax "Token Plan usage limit reached"), not a short rate limit.
+func botProviderQuotaExhausted(err error) bool {
+	msg := strings.ToLower(err.Error())
+	for _, s := range []string{"usage limit", "quota", "insufficient", "purchase credits"} {
+		if strings.Contains(msg, s) {
+			return true
+		}
+	}
+	return false
+}
+
 // botProviderTransientExhausted reports whether err is a transient provider
 // failure whose retries are already spent.
 func botProviderTransientExhausted(err error) bool {
@@ -119,6 +131,12 @@ func botCallWithTransientRetry(ctx context.Context, restaurantID int, ref string
 		status, ok := botProviderHTTPStatus(err)
 		if !ok || !botTransientProviderStatus(status) {
 			return resp, err
+		}
+		if botProviderQuotaExhausted(err) {
+			// wa_bot_provider_chain_v1: a spent subscription quota will not come
+			// back in seconds; move on to the next provider right away.
+			botCheckpointCtx(ctx, "wa_bot_llm_retry_v1", "restaurant_id=%d model=%s status=%d decision=quota_exhausted", restaurantID, ref, status)
+			return resp, &botProviderExhaustedError{err: err}
 		}
 		if attempt >= len(botLLMRetryBackoffs) {
 			botCheckpointCtx(ctx, "wa_bot_llm_retry_v1", "restaurant_id=%d model=%s status=%d decision=exhausted attempts=%d", restaurantID, ref, status, attempt+1)
@@ -310,9 +328,15 @@ func (s *Server) botAnthropicCall(ctx context.Context, baseURL, apiKey, model, s
 // giving up (wa_bot_thinking_budget_v1): the request is never dropped for a
 // reason the tenant can pay to fix.
 func (s *Server) botLLMCallRouted(ctx context.Context, restaurantID int, routing botAIRouting, sessionID, system string, messages []botMessage, tools []botToolDef) (botLLMResponse, string, error) {
-	refs := []string{routing.PrimaryModel}
-	if routing.FallbackModel != "" && routing.FallbackModel != routing.PrimaryModel {
-		refs = append(refs, routing.FallbackModel)
+	// wa_bot_provider_chain_v1: primary, tenant fallback, then the default
+	// three-provider chain (MiniMax -> Z.AI -> OpenCode Go), deduplicated.
+	var refs []string
+	seen := map[string]bool{}
+	for _, ref := range append([]string{routing.PrimaryModel, routing.FallbackModel}, botDefaultProviderChain...) {
+		if ref = strings.TrimSpace(ref); ref != "" && !seen[ref] {
+			seen[ref] = true
+			refs = append(refs, ref)
+		}
 	}
 	var lastErr error
 	anyExhausted := false

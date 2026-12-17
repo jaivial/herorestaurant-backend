@@ -178,6 +178,18 @@ d=json.load(sys.stdin)[0]
 print("\n".join(d["Config"]["Env"]))
 ' | grep -vE '^(PATH|HOME|HOSTNAME)=' > "$ENVFILE"
 chmod 600 "$ENVFILE"
+# wa_bot_provider_chain_v1: rotar o anadir claves (MiniMax, Z.AI, OpenCode Go)
+# sin tocar el resto. Cada KEY=VALUE de este fichero sustituye a la del vivo.
+OVERRIDES="${NVC_ENV_OVERRIDES:-$MULTI_REPO/.env.backend-overrides}"
+if [ -f "$OVERRIDES" ]; then
+  keys=$(grep -E '^[A-Za-z_][A-Za-z0-9_]*=' "$OVERRIDES" | cut -d= -f1 | paste -sd'|')
+  if [ -n "$keys" ]; then
+    grep -vE "^($keys)=" "$ENVFILE" > "$ENVFILE.tmp" || true
+    grep -E '^[A-Za-z_][A-Za-z0-9_]*=' "$OVERRIDES" >> "$ENVFILE.tmp"
+    mv "$ENVFILE.tmp" "$ENVFILE"; chmod 600 "$ENVFILE"
+    echo "   overrides aplicados desde $OVERRIDES: ${keys//|/ }"
+  fi
+fi
 echo "   $(wc -l < "$ENVFILE") variables -> $ENVFILE"
 
 echo "== 6) dejar la imagen rodante como rollback =="
