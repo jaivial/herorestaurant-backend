@@ -53,7 +53,7 @@ func botToolChainDef() botToolDef {
 	return botToolDef{
 		Name: "tool_chain",
 		Description: "Ejecuta hasta 20 custom tools en UNA llamada, en orden, usando los mismos permisos y guardas que una llamada individual. Úsala para varias lecturas/escrituras (por ejemplo crear varios cafés) sin gastar una iteración por elemento. " +
-			`calls: [{id, name, input, fields?}]. Usa ids únicos; sin envíos ni recursión. En input usa {"$ref":"paso.ruta.0.valor"} sobre resultados completos anteriores. En get_date_overview pide solo campos necesarios con fields, p.ej. ["morning_hours","night_hours"]. Sin fields devuelve todo. Reintenta solo pasos fallidos, nunca repitas escrituras correctas.`,
+			`calls: [{id, name, input, fields?}]. Usa ids únicos; sin envíos ni recursión. En input usa {"$ref":"paso.ruta.0.valor"} sobre resultados completos anteriores. En get_date_overview pide solo campos necesarios con fields, p.ej. ["morning_hours","night_hours"]. same_as indica el id de una lectura idéntica ya devuelta. Reintenta solo pasos fallidos, nunca repitas escrituras correctas.`,
 		InputSchema: botSchema(`{"type":"object","additionalProperties":false,"properties":{"calls":{"type":"array","minItems":1,"maxItems":20,"items":{"type":"object","additionalProperties":false,"properties":{"id":{"type":"string"},"name":{"type":"string"},"input":{"type":"object"},"fields":{"type":"array","items":{"type":"string"}}},"required":["id","name","input"]}}},"required":["calls"]}`),
 	}
 }
@@ -69,11 +69,10 @@ func (s *Server) botToolChain(ctx context.Context, exec botToolExecutor, input j
 	if err != nil {
 		return botJSON(map[string]any{"error": err.Error()}), nil
 	}
-	in2 := struct{ Calls []botToolChainCall }{calls}
-	if len(in2.Calls) == 0 {
+	if len(calls) == 0 {
 		return botJSON(map[string]any{"error": "calls debe contener al menos una llamada"}), nil
 	}
-	if len(in2.Calls) > botToolChainMaxCalls {
+	if len(calls) > botToolChainMaxCalls {
 		return botJSON(map[string]any{"error": fmt.Sprintf("demasiadas llamadas: máximo %d", botToolChainMaxCalls)}), nil
 	}
 
@@ -83,14 +82,18 @@ func (s *Server) botToolChain(ctx context.Context, exec botToolExecutor, input j
 		Name   string          `json:"name"`
 		OK     bool            `json:"ok"`
 		Result json.RawMessage `json:"result,omitempty"`
+		SameAs string          `json:"same_as,omitempty"`
 		Error  string          `json:"error,omitempty"`
 	}
-	results := make([]stepResult, 0, len(in2.Calls))
-	outputs := make(map[string]any, len(in2.Calls))
-	seen := make(map[string]bool, len(in2.Calls))
+	results := make([]stepResult, 0, len(calls))
+	outputs := make(map[string]any, len(calls))
+	seen := make(map[string]bool, len(calls))
+	// wa_bot_chain_reuse_v1: only within a contiguous run of public date reads.
+	// Any other tool may mutate state or require fresh authorization.
+	reads := make(map[string]int)
 	succeeded := 0
 	terminal := false
-	for i, call := range in2.Calls {
+	for i, call := range calls {
 		call.ID = strings.TrimSpace(call.ID)
 		call.Name = strings.TrimSpace(call.Name)
 		result := stepResult{Index: i, ID: call.ID, Name: call.Name}
@@ -108,6 +111,24 @@ func (s *Server) botToolChain(ctx context.Context, exec botToolExecutor, input j
 			resolved, err = botToolChainResolve(call.Input, outputs)
 		}
 		started := time.Now()
+		var key string
+		switch call.Name {
+		case "get_date_overview", "get_day_schedule", "check_day_capacity", "check_availability_for_party":
+			if err == nil && ctx.Err() == nil {
+				key = call.Name + ":" + string(resolved) + ":" + botJSON(call.Fields)
+				if index, found := reads[key]; found {
+					prior := results[index]
+					result.OK, result.SameAs = true, prior.ID
+					outputs[call.ID] = outputs[prior.ID]
+					results = append(results, result)
+					succeeded++
+					botCheckpointCtx(ctx, "wa_bot_chain_reuse_v1", "index=%d source=%d tool=%s bytes_reused=%d", i, index, call.Name, len(prior.Result))
+					continue
+				}
+			}
+		default:
+			clear(reads)
+		}
 		var out string
 		if err == nil {
 			out, err = exec(ctx, call.Name, resolved)
@@ -128,6 +149,11 @@ func (s *Server) botToolChain(ctx context.Context, exec botToolExecutor, input j
 		if result.OK {
 			succeeded++
 			outputs[call.ID] = decoded
+			// The overview can succeed with partial data after a database error.
+			data, _ := decoded.(map[string]any)
+			if key != "" && data["date"] != nil && (call.Name != "get_date_overview" || (data["open"] != nil && data["free_seats"] != nil)) {
+				reads[key] = i
+			}
 		} else if botToolTerminal(out) {
 			terminal = true
 		}

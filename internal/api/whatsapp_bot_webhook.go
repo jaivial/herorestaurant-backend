@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"log"
 	"net/http"
@@ -554,12 +555,10 @@ const botFallbackReplyText = "Perdona, ahora mismo no puedo responderte. ¿Puede
 // botProcessMessage runs the full agent turn for an inbound message.
 func (s *Server) botProcessMessage(ctx context.Context, restaurantID int, msg botWebhookMessage, parts ...botWebhookMessage) error {
 	turnStarted := time.Now()
-	// Coordination id: wa_bot_turn_diag_v1 - the whole turn is correlated by
-	// the existing per-conversation session id (botSessionID, shared with the
-	// LLM session header, the pipeline log and the stored decision trace), so
-	// every diag event of this turn (tool results, guards, reply) reconstructs
-	// it end to end without inventing a new identifier.
-	ctx = diag.WithCoordination(ctx, botSessionID(restaurantID, msg.Sender))
+	// wa_bot_turn_diag_v2: usage and diagnostics share a turn, not a whole chat.
+	// Keep the provider session stable and reserve room in VARCHAR(64) for the suffix.
+	sessionID := botSessionID(restaurantID, msg.Sender)
+	ctx = diag.WithCoordination(ctx, fmt.Sprintf("%.47s-%016x", sessionID, turnStarted.UnixNano()))
 	// wa_bot_privileged_turn_budget_v1: a privileged turn is a staff job, not
 	// a chat: its model calls may use the turn's remaining budget instead of
 	// the fixed per-call cap.
@@ -876,7 +875,6 @@ func (s *Server) botProcessMessage(ctx context.Context, restaurantID int, msg bo
 			return s.botToolChain(ctx, privilegedExec, input)
 		}
 	}
-	sessionID := botSessionID(restaurantID, msg.Sender)
 	caller := func(ctx context.Context, system string, msgs []botMessage, tools []botToolDef) (botLLMResponse, string, error) {
 		return s.botLLMCallRouted(ctx, restaurantID, routing, sessionID, system, msgs, tools)
 	}
