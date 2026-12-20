@@ -55,9 +55,6 @@ func (s *Server) botToolDateOverview(ctx context.Context, restaurantID int, inpu
 	if sched, err := s.botResolveDaySchedule(ctx, restaurantID, dateISO); err == nil {
 		out["open"] = sched.Open
 		out["weekday"] = sched.Weekday
-		// wa_bot_date_reads_batch_v1: superset of get_day_schedule.
-		out["weekday_open"] = sched.WeekdayOpen
-		out["opening_mode"] = sched.OpeningMode
 		out["morning_hours"] = sched.MorningHours
 		out["night_hours"] = sched.NightHours
 		out["has_schedule_override"] = sched.HasOverride
