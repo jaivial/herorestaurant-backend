@@ -142,9 +142,6 @@ func renderBotSystemPrompt(d botPromptData) string {
 
 	b.WriteString("## IDENTIDAD\n")
 	fmt.Fprintf(&b, "Eres el asistente virtual de **%s**. Gestionas reservas y dudas de clientes por WhatsApp.\n", brand)
-	if d.PushName != "" {
-		fmt.Fprintf(&v, "Estás conversando con **%s**.\n", d.PushName)
-	}
 	b.WriteString("\n")
 
 	// Coordination id: wa_bot_outbound_guard_v1 - brevity and human language
@@ -159,9 +156,6 @@ func renderBotSystemPrompt(d botPromptData) string {
 	// available actions change.
 	if d.InGroup {
 		b.WriteString("## MODO GRUPO INTERNO (equipo del restaurante)\n")
-		if d.GroupMember != "" {
-			fmt.Fprintf(&v, "Quien te menciona en el grupo es %s.\n", d.GroupMember)
-		}
 		b.WriteString("Has sido mencionado en el **grupo interno del restaurante** por un miembro del equipo. NO es un cliente: es un miembro del equipo que te escribe para gestionar reservas en nombre de un cliente.\n")
 		b.WriteString("- Responde al equipo de forma directa y concisa, como un colega: no uses el tono ni las frases de \"querido cliente\".\n")
 		if !(d.PrivilegedGroup && d.SpecialAdminTools) { // wa_bot_catalog_v2: staff works by booking_id
@@ -279,6 +273,12 @@ func renderBotSystemPrompt(d botPromptData) string {
 	b.WriteString("\n")
 
 	v.WriteString("## CLIENTE\n")
+	if d.PushName != "" {
+		fmt.Fprintf(&v, "Estás conversando con **%s**.\n", d.PushName)
+	}
+	if d.InGroup && d.GroupMember != "" {
+		fmt.Fprintf(&v, "Quien te menciona en el grupo es %s.\n", d.GroupMember)
+	}
 	if d.UserPhone != "" {
 		fmt.Fprintf(&v, "- Teléfono: %s\n", d.UserPhone)
 	}
