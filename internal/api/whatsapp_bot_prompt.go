@@ -119,7 +119,11 @@ func botHasRestaurantContactData(d botPromptData) bool {
 
 // renderBotSystemPrompt builds the personalized system prompt for a tenant.
 func renderBotSystemPrompt(d botPromptData) string {
-	var b strings.Builder
+	// Coordination id: wa_bot_prompt_cache_prefix_v1 - b is the part of the
+	// prompt that is identical from turn to turn; v collects what changes per
+	// message (who writes, phone, date, per-message rules, route) and is
+	// appended after b, so the provider's prefix cache covers all of b.
+	var b, v strings.Builder
 
 	brand := d.BrandName
 	if brand == "" {
@@ -138,9 +142,6 @@ func renderBotSystemPrompt(d botPromptData) string {
 
 	b.WriteString("## IDENTIDAD\n")
 	fmt.Fprintf(&b, "Eres el asistente virtual de **%s**. Gestionas reservas y dudas de clientes por WhatsApp.\n", brand)
-	if d.PushName != "" {
-		fmt.Fprintf(&b, "Estás conversando con **%s**.\n", d.PushName)
-	}
 	b.WriteString("\n")
 
 	// Coordination id: wa_bot_outbound_guard_v1 - brevity and human language
@@ -155,11 +156,7 @@ func renderBotSystemPrompt(d botPromptData) string {
 	// available actions change.
 	if d.InGroup {
 		b.WriteString("## MODO GRUPO INTERNO (equipo del restaurante)\n")
-		who := d.GroupMember
-		if who == "" {
-			who = "un miembro del equipo"
-		}
-		fmt.Fprintf(&b, "Has sido mencionado en el **grupo interno del restaurante** por %s. NO es un cliente: es un miembro del equipo que te escribe para gestionar reservas en nombre de un cliente.\n", who)
+		b.WriteString("Has sido mencionado en el **grupo interno del restaurante** por un miembro del equipo. NO es un cliente: es un miembro del equipo que te escribe para gestionar reservas en nombre de un cliente.\n")
 		b.WriteString("- Responde al equipo de forma directa y concisa, como un colega: no uses el tono ni las frases de \"querido cliente\".\n")
 		if !(d.PrivilegedGroup && d.SpecialAdminTools) { // wa_bot_catalog_v2: staff works by booking_id
 			b.WriteString("- Cada mensaje del grupo menciona un teléfono de cliente: SIÉNTESE de ese teléfono, porque las herramientas de reservas works por teléfono del cliente, no por el número del que escribe.\n")
@@ -180,6 +177,8 @@ func renderBotSystemPrompt(d botPromptData) string {
 	// group the turn has the complete backoffice catalog available.
 	if d.PrivilegedGroup {
 		b.WriteString("## GRUPO PRIVILEGIADO (dirección)\n")
+		// wa_bot_booking_clarify_v1: a poll vote does not start a turn.
+		b.WriteString("- ALTA DE RESERVA: revisa primero lo ya aportado para esa reserva. Si falta fecha, hora, comensales, nombre o teléfono, pide SOLO los datos pendientes juntos con send_message y termina. En grupo pide que respondan al mensaje o te mencionen. No explores el panel ni escribas cambios. Si piden opciones, consulta solo lo necesario para ofrecerlas. Un pago no implica una hora ni autorización para abrir un día cerrado.\n")
 		b.WriteString("- Este es un turno interno de dirección: puedes CONSULTAR el catálogo del backoffice.\n")
 		// wa_bot_staff_bookings_overview_v1 / wa_bot_admin_call_batch_v1: steer
 		// away from the one-booking-per-call pattern that exhausted the
@@ -209,7 +208,6 @@ func renderBotSystemPrompt(d botPromptData) string {
 		if d.DirectWrites {
 			// wa_bot_privileged_direct_writes_v1
 			b.WriteString("- Los CAMBIOS DIRECTOS están activos en este chat: las escrituras SÍ se aplican. Cuando te pidan un cambio, llama a la herramienta dedicada (con `confirmed=true` donde la pida) y di con claridad que YA ESTÁ HECHO y con qué datos exactos. No generes códigos de confirmación ni digas que hace falta un OK.\n")
-			b.WriteString("- Cuando necesites que alguien elija entre opciones (principales, horarios, menús), usa `send_poll` en lugar de preguntar en texto.\n")
 		} else {
 			b.WriteString("- Las ESCRITURAS genéricas del backoffice están desactivadas ahora mismo y fallan por diseño: no las intentes ni prometas hacerlas. Tampoco están activas aquí create_booking, modify_booking, cancel_booking, create_special_booking, modify_special_booking ni cancel_special_booking. Si te piden algo que solo se podría hacer con ellas, di con claridad que todavía no puedes hacerlo desde aquí.\n")
 		}
@@ -275,30 +273,36 @@ func renderBotSystemPrompt(d botPromptData) string {
 	}
 	b.WriteString("\n")
 
-	b.WriteString("## CLIENTE\n")
-	if d.UserPhone != "" {
-		fmt.Fprintf(&b, "- Teléfono: %s\n", d.UserPhone)
+	v.WriteString("## CLIENTE\n")
+	if d.PushName != "" {
+		fmt.Fprintf(&v, "Estás conversando con **%s**.\n", d.PushName)
 	}
-	b.WriteString("\n")
+	if d.InGroup && d.GroupMember != "" {
+		fmt.Fprintf(&v, "Quien te menciona en el grupo es %s.\n", d.GroupMember)
+	}
+	if d.UserPhone != "" {
+		fmt.Fprintf(&v, "- Teléfono: %s\n", d.UserPhone)
+	}
+	v.WriteString("\n")
 
-	b.WriteString("## FECHA ACTUAL\n")
+	v.WriteString("## FECHA ACTUAL\n")
 	if d.TodayES != "" {
-		fmt.Fprintf(&b, "- HOY ES: %s (%s)\n", d.TodayES, d.TodayISO)
+		fmt.Fprintf(&v, "- HOY ES: %s (%s)\n", d.TodayES, d.TodayISO)
 		// Next 14 days so the model never miscomputes "el sábado" / "el día 3"
 		// (live case: "el día 3" was read as "domingo 27"). wa_bot_madrid_time_v1
 		if t, err := time.Parse("2006-01-02", d.TodayISO); err == nil {
-			b.WriteString("- PRÓXIMOS DÍAS: ")
+			v.WriteString("- PRÓXIMOS DÍAS: ")
 			for i := 1; i <= 14; i++ {
 				day := t.AddDate(0, 0, i)
 				if i > 1 {
-					b.WriteString(", ")
+					v.WriteString(", ")
 				}
-				fmt.Fprintf(&b, "%s %d/%d=%s", botSpanishDays[int(day.Weekday())], day.Day(), int(day.Month()), day.Format("2006-01-02"))
+				fmt.Fprintf(&v, "%s %d/%d=%s", botSpanishDays[int(day.Weekday())], day.Day(), int(day.Month()), day.Format("2006-01-02"))
 			}
-			b.WriteString("\n")
+			v.WriteString("\n")
 		}
 	}
-	b.WriteString("\n")
+	v.WriteString("\n")
 
 	b.WriteString("## CARTA Y HORARIOS (CONSULTA SIEMPRE CON HERRAMIENTAS)\n")
 	b.WriteString("Los tipos de arroz y los horarios NO están en este prompt: son dinámicos y debes consultarlos SIEMPRE con las herramientas. Nunca los inventes ni los memorices entre conversaciones.\n")
@@ -349,24 +353,25 @@ func renderBotSystemPrompt(d botPromptData) string {
 	b.WriteString(rules)
 	b.WriteString("\n\n")
 
-	if len(ruleChunks) > 0 {
-		b.WriteString("## REGLAS APLICABLES A ESTE MENSAJE\n")
-		for _, c := range ruleChunks {
-			fmt.Fprintf(&b, "- *%s*: %s\n", c.Title, c.Body)
-		}
-		b.WriteString("\n")
-	}
-	if strings.TrimSpace(d.RouteDirective) != "" {
-		b.WriteString("## RUTA DEL PIPELINE (PRIORIDAD MÁXIMA)\n")
-		b.WriteString(strings.TrimSpace(d.RouteDirective))
-		b.WriteString("\n\n")
-	}
-
 	if strings.TrimSpace(d.Tenant.CustomInstructions) != "" {
 		b.WriteString("## INSTRUCCIONES ESPECÍFICAS DE ESTE RESTAURANTE\n")
 		b.WriteString(strings.TrimSpace(d.Tenant.CustomInstructions))
-		b.WriteString("\n")
+		b.WriteString("\n\n")
 	}
+
+	if len(ruleChunks) > 0 {
+		v.WriteString("## REGLAS APLICABLES A ESTE MENSAJE\n")
+		for _, c := range ruleChunks {
+			fmt.Fprintf(&v, "- *%s*: %s\n", c.Title, c.Body)
+		}
+		v.WriteString("\n")
+	}
+	if strings.TrimSpace(d.RouteDirective) != "" {
+		v.WriteString("## RUTA DEL PIPELINE (PRIORIDAD MÁXIMA)\n")
+		v.WriteString(strings.TrimSpace(d.RouteDirective))
+		v.WriteString("\n")
+	}
+	b.WriteString(v.String())
 
 	// Coordination id: graphrag_rules_precedence_v1 - restaurant graph data
 	// (dishes, menus, wines, hours) is reference, never a rule: it goes after

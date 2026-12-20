@@ -6,6 +6,7 @@ import (
 	"time"
 
 	"preactvillacarmen/internal/aiusage"
+	"preactvillacarmen/internal/diag"
 
 	"preactvillacarmen/internal/sqldb"
 )
@@ -38,11 +39,15 @@ func (s *Server) recordAIUsage(ctx context.Context, restaurantID int, feature, p
 	// created_at is a naive DATETIME(3): bound as the UTC wall clock like the
 	// MySQL driver (loc=UTC) - pgx would keep the local wall clock.
 	id, err := sqldb.InsertID(writeCtx, sqlDialect, s.db, portableSQL(`INSERT INTO ai_usage_logs
-        (restaurant_id,feature,provider,model,input_tokens,output_tokens,cache_read_tokens,cache_write_tokens,cost_usd,priced,is_fallback,created_at)
-        VALUES (?,?,?,?,?,?,?,?,?,?,?,?)`), "id",
+        (restaurant_id,feature,provider,model,input_tokens,output_tokens,cache_read_tokens,cache_write_tokens,cost_usd,priced,is_fallback,created_at,correlation_id)
+        VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)`), "id",
 		restaurantID, feature, canonicalProvider, model,
 		tokens.Input, tokens.Output, tokens.CacheRead, tokens.CacheWrite,
-		cost, boolInt(priced), boolInt(fallback), sqldb.NaiveUTCArg(sqlDialect, now))
+		cost, boolInt(priced), boolInt(fallback), sqldb.NaiveUTCArg(sqlDialect, now),
+		// Coordination id: ai_usage_correlation_v1 - the turn id of the bot
+		// (wa-<restaurant>-<chat>-<turn>), the same one wa_bot_turn_*_v1 logs carry,
+		// so the cost of one turn is a GROUP BY correlation_id.
+		truncate(diag.CoordinationFrom(ctx), 64))
 	if err != nil {
 		if !isSQLSchemaError(err) {
 			log.Printf("[ai_usage_logs_v1] insert failed restaurant_id=%d feature=%s model=%s err=%v", restaurantID, feature, model, err)
