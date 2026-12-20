@@ -882,6 +882,9 @@ func (s *Server) botProcessMessage(ctx context.Context, restaurantID int, msg bo
 	// Coordination id: wa_bot_tool_grants_v1 - per-chat tool control: the
 	// catalog offered to the model is filtered, and the executor re-checks.
 	tools = botToolGrantsFilter(tools, tenant, msg.ChatJID)
+	if msg.PrivilegedGroup && botToolDeniedForChat("tool_search", tenant, msg.ChatJID) == "" {
+		tools, caller, exec = botSearchCatalog(ctx, tools, caller, exec)
+	}
 	botCheckpointCtx(ctx, "wa_bot_turn_start_v1", "restaurant_id=%d sender=%s message_id=%s privileged=%t direct_writes=%t tools=%d request=%s",
 		restaurantID, msg.Sender, msg.MessageID, msg.PrivilegedGroup, tenant.PrivilegedDirectWrites, len(tools), botDiagPreview(msg.Text, 300))
 	result, err := s.botRunAgentLoopWith(ctx, caller, system, messages, tools, exec)
