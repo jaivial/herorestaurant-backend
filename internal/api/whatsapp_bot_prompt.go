@@ -177,6 +177,8 @@ func renderBotSystemPrompt(d botPromptData) string {
 	// group the turn has the complete backoffice catalog available.
 	if d.PrivilegedGroup {
 		b.WriteString("## GRUPO PRIVILEGIADO (dirección)\n")
+		// wa_bot_booking_clarify_v1: a poll vote does not start a turn.
+		b.WriteString("- ALTA DE RESERVA: revisa primero lo ya aportado para esa reserva. Si falta fecha, hora, comensales, nombre o teléfono, pide SOLO los datos pendientes juntos con send_message y termina. En grupo pide que respondan al mensaje o te mencionen. No explores el panel ni escribas cambios. Si piden opciones, consulta solo lo necesario para ofrecerlas. Un pago no implica una hora ni autorización para abrir un día cerrado.\n")
 		b.WriteString("- Este es un turno interno de dirección: puedes CONSULTAR el catálogo del backoffice.\n")
 		// wa_bot_staff_bookings_overview_v1 / wa_bot_admin_call_batch_v1: steer
 		// away from the one-booking-per-call pattern that exhausted the
@@ -206,7 +208,6 @@ func renderBotSystemPrompt(d botPromptData) string {
 		if d.DirectWrites {
 			// wa_bot_privileged_direct_writes_v1
 			b.WriteString("- Los CAMBIOS DIRECTOS están activos en este chat: las escrituras SÍ se aplican. Cuando te pidan un cambio, llama a la herramienta dedicada (con `confirmed=true` donde la pida) y di con claridad que YA ESTÁ HECHO y con qué datos exactos. No generes códigos de confirmación ni digas que hace falta un OK.\n")
-			b.WriteString("- Cuando necesites que alguien elija entre opciones (principales, horarios, menús), usa `send_poll` en lugar de preguntar en texto.\n")
 		} else {
 			b.WriteString("- Las ESCRITURAS genéricas del backoffice están desactivadas ahora mismo y fallan por diseño: no las intentes ni prometas hacerlas. Tampoco están activas aquí create_booking, modify_booking, cancel_booking, create_special_booking, modify_special_booking ni cancel_special_booking. Si te piden algo que solo se podría hacer con ellas, di con claridad que todavía no puedes hacerlo desde aquí.\n")
 		}

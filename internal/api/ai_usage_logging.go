@@ -45,7 +45,7 @@ func (s *Server) recordAIUsage(ctx context.Context, restaurantID int, feature, p
 		tokens.Input, tokens.Output, tokens.CacheRead, tokens.CacheWrite,
 		cost, boolInt(priced), boolInt(fallback), sqldb.NaiveUTCArg(sqlDialect, now),
 		// Coordination id: ai_usage_correlation_v1 - the turn id of the bot
-		// (wa-<restaurant>-<chat>), the same one wa_bot_turn_*_v1 logs carry,
+		// (wa-<restaurant>-<chat>-<turn>), the same one wa_bot_turn_*_v1 logs carry,
 		// so the cost of one turn is a GROUP BY correlation_id.
 		truncate(diag.CoordinationFrom(ctx), 64))
 	if err != nil {
