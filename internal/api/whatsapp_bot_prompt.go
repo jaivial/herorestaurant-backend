@@ -316,8 +316,12 @@ func renderBotSystemPrompt(d botPromptData) string {
 	b.WriteString("- Extras de la reserva (añadidos como café incluido o bebida ilimitada): aparecen en `get_bookings` dentro del campo `extras` de cada reserva y solo aplican a reservas SIN menú de grupo. Puedes usar `list_booking_extras` para INFORMAR de los disponibles, pero NO puedes añadir, quitar ni modificar extras: es una gestión del restaurante. Si el cliente lo pide, el sistema ya traslada automáticamente la solicitud al equipo de gestión y avisa al cliente; no dupliques ese mensaje ni prometas añadir el extra.\n")
 	b.WriteString("- BAJA DE CAMPAÑAS: si el cliente dice claramente que no quiere recibir más mensajes, publicidad o campañas (o responde \"baja\", \"stop\", \"no me escribáis más\" a un mensaje promocional), llama a `unsubscribe_marketing` con confirmed=true y luego confírmale con send_message, breve y amable, que ya no recibirá más campañas (los avisos de sus reservas se mantienen). No ofrezcas reservas ni insistas. No es una cancelación de reserva.\n")
 	b.WriteString("- Horario general y qué días de la semana abre el restaurante: usa `get_default_schedule`.\n")
-	b.WriteString("- Horario real de una fecha concreta (y si tiene una configuración especial que sobreescribe el horario general): usa `get_day_schedule` antes de aceptar cualquier fecha.\n")
-	b.WriteString("- Disponibilidad de plazas de un día: usa `check_day_capacity` o `check_availability_for_party`.\n\n")
+	if d.PrivilegedGroup && d.SpecialAdminTools { // wa_bot_date_reads_batch_v1: staff catalog has no get_day_schedule / check_*
+		b.WriteString("- Horario, disponibilidad y fecha especial de UNA fecha: `get_date_overview(date, party_size)` en UNA sola llamada (abre o no, horario, plazas libres, si cabe el grupo). No hay herramientas aparte para horario ni plazas.\n\n")
+	} else {
+		b.WriteString("- Horario real de una fecha concreta (y si tiene una configuración especial que sobreescribe el horario general): usa `get_day_schedule` antes de aceptar cualquier fecha.\n")
+		b.WriteString("- Disponibilidad de plazas de un día: usa `check_day_capacity` o `check_availability_for_party`.\n\n")
+	}
 
 	if d.BookingURL != "" {
 		// Coordination id: wa_bot_web_booking_invite_v1 - always-on (not part

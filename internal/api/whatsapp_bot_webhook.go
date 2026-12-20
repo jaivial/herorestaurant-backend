@@ -784,7 +784,7 @@ func (s *Server) botProcessMessage(ctx context.Context, restaurantID int, msg bo
 			// admin scope gate (scope group + privileged turn + fresh member).
 			botTools = append(botTools, botToolDefsAdminReads()...)
 			// wa_bot_catalog_v2: drop customer phone-scoped tools (see botStaffPhoneScopedTools).
-			botTools = botWithoutTools(botTools, botStaffPhoneScopedTools)
+			botTools = botWithoutTools(botWithoutTools(botTools, botStaffPhoneScopedTools), botStaffDateSubsetTools)
 			// wa_bot_intent_catalog_v1: drop tool groups unrelated to this message.
 			if drop := botIntentPrunedTools(msg.Text); len(drop) > 0 {
 				botTools = botWithoutTools(botTools, drop)
