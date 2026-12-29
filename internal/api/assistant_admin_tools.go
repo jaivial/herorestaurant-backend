@@ -354,6 +354,11 @@ func forkyPathIsAccountManagement(path string) bool {
 	if p == "" {
 		return false
 	}
+	// A mailbox can receive password resets. Never expose it or modify its
+	// credentials from a service session borrowed by a conversational bot.
+	if p == "/config/email-provider" || strings.HasPrefix(p, "/webmail/") {
+		return true
+	}
 	// The panel's own accounts and their roles.
 	if p == "/users" || strings.HasPrefix(p, "/users/") {
 		return true
