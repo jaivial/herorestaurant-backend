@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"preactvillacarmen/internal/httpx"
+	"preactvillacarmen/internal/sqldb"
 )
 
 const (
@@ -2563,6 +2564,12 @@ type boEmailProviderConfig struct {
 	SMTPPassword     string `json:"-"`
 	SMTPFromEmail    string `json:"smtpFromEmail"`
 	SMTEncryption    string `json:"smtpEncryption"`
+	IMAPHost         string `json:"imapHost"`
+	IMAPPort         int    `json:"imapPort"`
+	IMAPUseSMTP      bool   `json:"imapUseSmtp"`
+	IMAPUsername     string `json:"imapUsername"`
+	IMAPPassword     string `json:"-"`
+	HasIMAPPassword  bool   `json:"hasImapPassword"`
 	GmailAppPassword string `json:"-"`
 	GmailFromEmail   string `json:"gmailFromEmail"`
 	IsActive         bool   `json:"isActive"`
@@ -2577,6 +2584,8 @@ type boEmailProviderConfig struct {
 func (c boEmailProviderConfig) sanitized() boEmailProviderConfig {
 	c.HasSMTPPassword = strings.TrimSpace(c.SMTPPassword) != ""
 	c.HasGmailAppPassword = strings.TrimSpace(c.GmailAppPassword) != ""
+	c.HasIMAPPassword = c.IMAPPassword != ""
+	c.IMAPPassword = ""
 	c.SMTPPassword = ""
 	c.GmailAppPassword = ""
 	return c
@@ -2591,6 +2600,12 @@ type boEmailProviderSetRequest struct {
 	SMTPPassword     *string `json:"smtpPassword,omitempty"`
 	SMTPFromEmail    *string `json:"smtpFromEmail,omitempty"`
 	SMTEncryption    *string `json:"smtpEncryption,omitempty"`
+	RestaurantID     *int    `json:"restaurantId,omitempty"`
+	IMAPHost         *string `json:"imapHost,omitempty"`
+	IMAPPort         *int    `json:"imapPort,omitempty"`
+	IMAPUseSMTP      *bool   `json:"imapUseSmtp,omitempty"`
+	IMAPUsername     *string `json:"imapUsername,omitempty"`
+	IMAPPassword     *string `json:"imapPassword,omitempty"`
 	GmailAppPassword *string `json:"gmailAppPassword,omitempty"`
 	GmailFromEmail   *string `json:"gmailFromEmail,omitempty"`
 	IsActive         *bool   `json:"isActive,omitempty"`
@@ -2598,66 +2613,46 @@ type boEmailProviderSetRequest struct {
 
 func defaultEmailProviderConfig() boEmailProviderConfig {
 	return boEmailProviderConfig{
-		Provider:         "smtp",
-		SMTPHost:         "",
-		SMTPPort:         587,
-		SMTPUsername:     "",
-		SMTPPassword:     "",
-		SMTPFromEmail:    "",
-		SMTEncryption:    "tls",
-		GmailAppPassword: "",
-		GmailFromEmail:   "",
-		IsActive:         false,
+		Provider: "smtp", SMTPHost: "smtp.titan.email", SMTPPort: 465, SMTEncryption: "ssl",
+		IMAPHost: "imap.titan.email", IMAPPort: 993, IMAPUseSMTP: true,
 	}
 }
 
 func boolFromInt(v int) bool { return v != 0 }
 
 func (s *Server) loadEmailProviderConfig(ctx context.Context, restaurantID int) (boEmailProviderConfig, error) {
-	out := defaultEmailProviderConfig()
-	var id, smtpPort, isActiveInt int
-	var provider, smtpHost, smtpUsername, smtpPassword, smtpFromEmail, smtpEncryption, gmailAppPassword, gmailFromEmail sql.NullString
-	err := s.db.QueryRowContext(ctx, portableSQL(`
-		SELECT id, provider, smtp_host, smtp_port, smtp_username, smtp_password, smtp_from_email, smtp_encryption,
-			gmail_app_password, gmail_from_email, is_active
-		FROM email_provider_config
-		WHERE restaurant_id = ?
-		LIMIT 1
-	`), restaurantID).Scan(&id, &provider, &smtpHost, &smtpPort, &smtpUsername, &smtpPassword, &smtpFromEmail, &smtpEncryption, &gmailAppPassword, &gmailFromEmail, &isActiveInt)
+	var out boEmailProviderConfig
+	var active, shared int
+	var smtpPass, imapPass, gmailPass sql.NullString
+	fields := []any{&out.ID, &out.Provider, &out.SMTPHost, &out.SMTPPort, &out.SMTPUsername, &smtpPass,
+		&out.SMTPFromEmail, &out.SMTEncryption, &gmailPass, &out.GmailFromEmail, &active}
+	const base = `SELECT id, provider, COALESCE(smtp_host,''), COALESCE(smtp_port,587), COALESCE(smtp_username,''), smtp_password,
+		COALESCE(smtp_from_email,''), COALESCE(smtp_encryption,'tls'), gmail_app_password, COALESCE(gmail_from_email,''), COALESCE(is_active,0)`
+	const source = ` FROM email_provider_config WHERE restaurant_id = ? LIMIT 1`
+	err := s.db.QueryRowContext(ctx, portableSQL(base+`, imap_host, imap_port, imap_use_smtp, imap_username, imap_password`+source), restaurantID).
+		Scan(append(fields, &out.IMAPHost, &out.IMAPPort, &shared, &out.IMAPUsername, &imapPass)...)
+	if sqldb.IsUndefinedObject(err) {
+		// PostgreSQL migrations are deployed separately. Keep transactional mail
+		// working during the rollout; no writes use the old schema.
+		out.IMAPPort, shared = 993, 1
+		err = s.db.QueryRowContext(ctx, portableSQL(base+source), restaurantID).Scan(fields...)
+	}
+	if errors.Is(err, sql.ErrNoRows) {
+		return defaultEmailProviderConfig(), nil
+	}
 	if err != nil {
-		if errors.Is(err, sql.ErrNoRows) {
-			return out, nil
-		}
-		return out, err
+		return boEmailProviderConfig{}, err
 	}
-	out.ID = id
-	if provider.Valid {
-		out.Provider = strings.TrimSpace(provider.String)
+	out.IsActive, out.IMAPUseSMTP = boolFromInt(active), boolFromInt(shared)
+	out.SMTPHost = strings.ToLower(strings.TrimSpace(out.SMTPHost))
+	out.SMTPUsername = strings.TrimSpace(out.SMTPUsername)
+	out.SMTPFromEmail = strings.TrimSpace(out.SMTPFromEmail)
+	out.GmailFromEmail = strings.TrimSpace(out.GmailFromEmail)
+	if out.IMAPHost == "" && out.IMAPUseSMTP {
+		out.IMAPHost = defaultIMAPHost(out.SMTPHost)
 	}
-	if smtpHost.Valid {
-		out.SMTPHost = strings.TrimSpace(smtpHost.String)
-	}
-	out.SMTPPort = smtpPort
-	if smtpUsername.Valid {
-		out.SMTPUsername = strings.TrimSpace(smtpUsername.String)
-	}
-	if smtpPassword.Valid {
-		out.SMTPPassword = smtpPassword.String
-	}
-	if smtpFromEmail.Valid {
-		out.SMTPFromEmail = strings.TrimSpace(smtpFromEmail.String)
-	}
-	if smtpEncryption.Valid {
-		out.SMTEncryption = strings.TrimSpace(smtpEncryption.String)
-	}
-	if gmailAppPassword.Valid {
-		out.GmailAppPassword = gmailAppPassword.String
-	}
-	if gmailFromEmail.Valid {
-		out.GmailFromEmail = strings.TrimSpace(gmailFromEmail.String)
-	}
-	out.IsActive = boolFromInt(isActiveInt)
-	return out, nil
+	out.SMTPPassword, out.IMAPPassword, out.GmailAppPassword = smtpPass.String, imapPass.String, gmailPass.String
+	return s.emailProviderSecrets(restaurantID, out, false)
 }
 
 func checkEmailProviderCompleteness(cfg boEmailProviderConfig) (bool, []string) {
@@ -2705,118 +2700,59 @@ func (s *Server) handleBOEmailProviderGet(w http.ResponseWriter, r *http.Request
 
 	isComplete, missingFields := checkEmailProviderCompleteness(cfg)
 
-	httpx.WriteJSON(w, http.StatusOK, map[string]any{
-		"success":       true,
-		"config":        cfg.sanitized(),
-		"isComplete":    isComplete,
-		"missingFields": missingFields,
-	})
-}
-
-func normalizeEncryption(v string) string {
-	switch strings.ToLower(strings.TrimSpace(v)) {
-	case "none", "tls", "ssl":
-		return mysqlLowerEnumArg(v) // repair-enums2: stored label (was raw v; PG native enum is exact)
-	default:
-		return "tls"
+	// Facturas needs the completeness flags, not the account or server details.
+	w.Header().Set("Cache-Control", "no-store")
+	result := map[string]any{"success": true, "isComplete": isComplete, "missingFields": missingFields}
+	if emailProviderAdmin(a) {
+		result["config"] = cfg.sanitized()
+		result["restaurantId"] = a.ActiveRestaurantID
 	}
-}
-
-func normalizeProvider(v string) string {
-	switch strings.ToLower(strings.TrimSpace(v)) {
-	case "smtp", "gmail":
-		return mysqlLowerEnumArg(v) // repair-enums2
-	default:
-		return "smtp"
-	}
+	httpx.WriteJSON(w, http.StatusOK, result)
 }
 
 func (s *Server) handleBOEmailProviderSet(w http.ResponseWriter, r *http.Request) {
-	a, ok := boAuthFromContext(r.Context())
+	restaurantID, draft, ok := s.emailProviderDraft(w, r)
 	if !ok {
-		httpx.WriteError(w, http.StatusUnauthorized, "Unauthorized")
 		return
 	}
-
-	var req boEmailProviderSetRequest
-	if err := readJSONBody(r, &req); err != nil {
-		httpx.WriteJSON(w, http.StatusBadRequest, map[string]any{
-			"success": false,
-			"message": "Invalid JSON",
-		})
-		return
-	}
-
-	current, err := s.loadEmailProviderConfig(r.Context(), a.ActiveRestaurantID)
+	m, err := draft.mailbox()
 	if err != nil {
-		httpx.WriteError(w, http.StatusInternalServerError, "Error consultando configuracion de email")
+		httpx.WriteError(w, http.StatusBadRequest, err.Error())
 		return
 	}
-
-	if req.Provider != nil {
-		current.Provider = normalizeProvider(*req.Provider)
+	// Older SMTP consumers do not use the webmail dialer. Reject non-public
+	// servers at configuration time as well as at webmail connection time.
+	if draft.Provider == "smtp" && (!websiteHostIsPublic(m.SMTPHost) || !websiteHostIsPublic(m.Host)) {
+		httpx.WriteError(w, http.StatusBadRequest, "Los servidores de correo deben tener direcciones públicas válidas.")
+		return
 	}
-	if req.SMTPHost != nil {
-		current.SMTPHost = strings.TrimSpace(*req.SMTPHost)
+	current, err := s.emailProviderSecrets(restaurantID, draft, true)
+	if err != nil {
+		httpx.WriteError(w, http.StatusInternalServerError, "No se pudieron proteger las credenciales de correo.")
+		return
 	}
-	if req.SMTPPort != nil {
-		port := *req.SMTPPort
-		if port <= 0 || port > 65535 {
-			httpx.WriteJSON(w, http.StatusOK, map[string]any{
-				"success": false,
-				"message": "smtp_port invalido",
-			})
-			return
-		}
-		current.SMTPPort = port
-	}
-	if req.SMTPUsername != nil {
-		current.SMTPUsername = strings.TrimSpace(*req.SMTPUsername)
-	}
-	if req.SMTPPassword != nil && strings.TrimSpace(*req.SMTPPassword) != "" {
-		current.SMTPPassword = *req.SMTPPassword
-	}
-	if req.SMTPFromEmail != nil {
-		current.SMTPFromEmail = strings.TrimSpace(*req.SMTPFromEmail)
-	}
-	if req.SMTEncryption != nil {
-		current.SMTEncryption = normalizeEncryption(*req.SMTEncryption)
-	}
-	if req.GmailAppPassword != nil && strings.TrimSpace(*req.GmailAppPassword) != "" {
-		current.GmailAppPassword = *req.GmailAppPassword
-	}
-	if req.GmailFromEmail != nil {
-		current.GmailFromEmail = strings.TrimSpace(*req.GmailFromEmail)
-	}
-	if req.IsActive != nil {
-		current.IsActive = *req.IsActive
-	}
-
-	activeInt := 0
-	if current.IsActive {
-		activeInt = 1
-	}
+	args := []any{current.Provider, current.SMTPHost, current.SMTPPort, current.SMTPUsername, current.SMTPPassword,
+		current.SMTPFromEmail, current.SMTEncryption, current.GmailAppPassword, current.GmailFromEmail,
+		current.IMAPHost, current.IMAPPort, boolToInt(current.IMAPUseSMTP), current.IMAPUsername, current.IMAPPassword,
+		boolToInt(current.IsActive), restaurantID}
 
 	if current.ID > 0 {
 		_, err = s.db.ExecContext(r.Context(), portableSQL(`
 			UPDATE email_provider_config SET
 				provider = ?, smtp_host = ?, smtp_port = ?, smtp_username = ?, smtp_password = ?,
 				smtp_from_email = ?, smtp_encryption = ?, gmail_app_password = ?, gmail_from_email = ?,
-				is_active = ?
-			WHERE id = ? AND restaurant_id = ?
-		`), current.Provider, current.SMTPHost, current.SMTPPort, current.SMTPUsername, current.SMTPPassword,
-			current.SMTPFromEmail, current.SMTEncryption, current.GmailAppPassword, current.GmailFromEmail,
-			activeInt, current.ID, a.ActiveRestaurantID)
+				imap_host = ?, imap_port = ?, imap_use_smtp = ?, imap_username = ?, imap_password = ?, is_active = ?
+			WHERE restaurant_id = ? AND id = ?
+		`), append(args, current.ID)...)
 	} else {
 		_, err = s.db.ExecContext(r.Context(), portableSQL(`
 			INSERT INTO email_provider_config (
-				restaurant_id, provider, smtp_host, smtp_port, smtp_username, smtp_password,
-				smtp_from_email, smtp_encryption, gmail_app_password, gmail_from_email, is_active
+				provider, smtp_host, smtp_port, smtp_username, smtp_password,
+				smtp_from_email, smtp_encryption, gmail_app_password, gmail_from_email,
+				imap_host, imap_port, imap_use_smtp, imap_username, imap_password, is_active, restaurant_id
 			)
-			VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-		`), a.ActiveRestaurantID, current.Provider, current.SMTPHost, current.SMTPPort, current.SMTPUsername,
-			current.SMTPPassword, current.SMTPFromEmail, current.SMTEncryption, current.GmailAppPassword,
-			current.GmailFromEmail, activeInt)
+			VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+		`), args...)
 	}
 	if err != nil {
 		httpx.WriteError(w, http.StatusInternalServerError, "Error guardando configuracion de email")
@@ -2824,12 +2760,13 @@ func (s *Server) handleBOEmailProviderSet(w http.ResponseWriter, r *http.Request
 	}
 
 	// Reload to get the stored values.
-	stored, err := s.loadEmailProviderConfig(r.Context(), a.ActiveRestaurantID)
+	stored, err := s.loadEmailProviderConfig(r.Context(), restaurantID)
 	if err != nil {
 		httpx.WriteError(w, http.StatusInternalServerError, "Error leyendo configuracion guardada")
 		return
 	}
 
+	w.Header().Set("X-Checkpoint", "mail_configuration_saved")
 	httpx.WriteJSON(w, http.StatusOK, map[string]any{
 		"success": true,
 		"config":  stored.sanitized(),
