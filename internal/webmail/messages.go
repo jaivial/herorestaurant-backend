@@ -36,7 +36,35 @@ func hasAttachments(body imap.BodyStructure) bool {
 	return found
 }
 
-func search(client *imapclient.Client, query, filter string) ([]imap.UID, error) {
+// Titan may not have indexed an APPEND yet. Supplement SEARCH from one
+// bounded page of current envelopes; fetching headers does not mark mail read.
+func recentMatches(client *imapclient.Client, count uint32, query, filter string, set *imap.UIDSet) error {
+	var seq imap.SeqSet
+	seq.AddRange(max(count, pageSize)-pageSize+1, count)
+	rows, err := client.Fetch(seq, &imap.FetchOptions{UID: true, Flags: true, Envelope: true}).Collect()
+	if err != nil {
+		return err
+	}
+	needle := strings.ToLower(query)
+	for _, row := range rows {
+		if row.UID == 0 || row.Envelope == nil || slices.Contains(row.Flags, imap.FlagDeleted) {
+			continue
+		}
+		m := metadata(row)
+		if (filter == "unread" && m.Seen) || (filter == "starred" && !m.Starred) {
+			continue
+		}
+		for _, value := range []string{m.Subject, m.From, m.To, m.Cc} {
+			if strings.Contains(strings.ToLower(value), needle) {
+				set.AddNum(row.UID)
+				break
+			}
+		}
+	}
+	return nil
+}
+
+func search(client *imapclient.Client, query, filter string, count uint32) ([]imap.UID, error) {
 	criteria := &imap.SearchCriteria{NotFlag: []imap.Flag{imap.FlagDeleted}}
 	if query != "" {
 		criteria.Text = []string{query}
@@ -57,6 +85,11 @@ func search(client *imapclient.Client, query, filter string) ([]imap.UID, error)
 	set, ok := res.All.(imap.UIDSet)
 	if !ok || set.Dynamic() {
 		return nil, errors.New("webmail: invalid UID search response")
+	}
+	if query != "" && count > 0 {
+		if err := recentMatches(client, count, query, filter, &set); err != nil {
+			return nil, err
+		}
 	}
 	// Never expand an unchecked server-supplied range (including max uint32).
 	var ids []imap.UID
@@ -188,7 +221,7 @@ func List(ctx context.Context, c Config, folder, query, filter string, page int)
 	if err != nil {
 		return nil, 0, 0, err
 	}
-	ids, err := search(client, strings.TrimSpace(query), filter)
+	ids, err := search(client, strings.TrimSpace(query), filter, box.NumMessages)
 	if err != nil {
 		return nil, 0, 0, err
 	}
