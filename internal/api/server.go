@@ -28,6 +28,7 @@ import (
 )
 
 type Server struct {
+	mailLive              mailHub
 	db                    *sql.DB
 	cfg                   config.Config
 	tenantCache           tenantDomainCache
@@ -867,6 +868,7 @@ func (s *Server) Routes() http.Handler {
 		r.With(s.requireBOSession, reservasGate).Get("/widget/settings", s.handleBOWidgetSettingsGet)
 		r.With(s.requireBOSession, reservasGate).Put("/widget/settings", s.handleBOWidgetSettingsPut)
 
+		r.With(s.requireBOSession, reservasGate).Route("/webmail", s.webmailRoutes)
 		r.With(s.requireBOSession, reservasGate).Get("/config/email-provider", s.handleBOEmailProviderGet)
 		r.With(s.requireBOSession, reservasGate).Post("/config/email-provider", s.handleBOEmailProviderSet)
 

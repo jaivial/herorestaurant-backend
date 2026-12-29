@@ -27,6 +27,37 @@ The new React SSR backoffice uses a cookie-based session (`bo_session`) and live
   - High-security routes/pages can use a shorter TTL (default `30m`, configurable with `BO_SESSION_HIGH_SECURITY_TTL_MINUTES` and `BO_SESSION_HIGH_SECURITY_PATH_PREFIXES`).
   - Each authenticated response includes `moving_expiration_date` (RFC3339 UTC) with the renewed expiration timestamp.
 
+## Correo del restaurante (`webmail_v1`)
+
+`/api/admin/webmail/*` uses `bo_session`, an active restaurant, the reservas gate
+and admin/root role. Send `X-Webmail: 1` for POST. All endpoints except `check`
+require `?restaurant=<activeRestaurantId>`; except `account` and `folders` they
+also require `&account=<fingerprint>` from the account response. Responses are
+private/no-store. A stale restaurant or account returns 409. Errors use
+`{success:false,message}`. Never expose provider passwords in a client response.
+
+| Method and suffix | Input → success payload (in addition to `success:true`) |
+|---|---|
+| GET `account` | `account,from` for composing without waiting for IMAP |
+| GET `folders` | `account,from,folders:[{name,role,unread}]` |
+| POST `list` | JSON `folder,query,filter,page` (all/unread/starred/attachments, 1-based, 30) → `messages,total,validity` |
+| GET `message` | query `folder,validity,uid` → `message` with text, untrusted HTML and attachment metadata. Does not set Seen. |
+| GET `attachment` | same query plus `index` (zero-based), `inline=1` only for recognized raster images → binary; otherwise download |
+| POST `action` | JSON `{folder,validity,uids,action,target?}` up to 30 UIDs; read/unread/star/unstar/move/delete or create with `target`. Permanent delete only in trash/drafts. |
+| POST `send` | multipart `message` JSON `{id, draft, to, cc, bcc, subject, text, html, inReplyTo, source?, retained?, replace?}` and repeated `files` (15 MiB combined). `source`/`replace` = `{folder,validity,uid}`; `retained` indexes original files. Draft means IMAP APPEND only. Returns `uid,validity,warning`. Reuse the UUID on retries; duplicate suppression lasts 30 min per process. Never automatically retry uncertain delivery. |
+| POST `ai` | JSON `{source,instruction,previous}` → `draft` plain text. Sends subject and bounded body to the configured router without tools; never sends email. |
+| GET `stream` | query `folder` → SSE `ready`, `changed`, `offline`; shared 12s IMAP STATUS polling per active folder, immediate local invalidations, 15s heartbeats. Reconnect after 120s to recheck access. |
+| POST `check` | Same JSON as settings, without persisting or sending. Verifies both SMTP and IMAP. |
+
+`GET /api/admin/config/email-provider` returns `isComplete,missingFields`; only
+admins get redacted `config,restaurantId`. `POST` to the same URL accepts
+`restaurantId,id,provider,isActive` plus SMTP fields and `imapHost,imapPort,
+imapUseSmtp,imapUsername,imapPassword` or `gmailFromEmail,gmailAppPassword`.
+Empty passwords preserve a secret only at an unchanged destination. New secrets
+are bound to tenant and endpoint via the configured vault. Apply MySQL 217 or
+its manual PostgreSQL counterpart before settings writes. Back up the vault
+key and verify provider access before rollout. Titan must permit external apps.
+
 ## Conventions
 
 - Most endpoints return JSON with either:

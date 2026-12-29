@@ -4,11 +4,9 @@ import (
 	"bufio"
 	"context"
 	"crypto/sha256"
-	"crypto/tls"
 	"encoding/hex"
 	"fmt"
 	"log/slog"
-	"net"
 	"net/http"
 	"os"
 	"regexp"
@@ -17,6 +15,7 @@ import (
 	"time"
 
 	"preactvillacarmen/internal/httpx"
+	"preactvillacarmen/internal/webmail"
 )
 
 // Coordination id: camp_bounce_sync_v1
@@ -166,13 +165,9 @@ func campaignSMTPErrorClass(msg string) string {
 
 // campaignReadBounceEvents reads recent notices from the sender mailbox
 // (minimal IMAP over TLS, read-only: BODY.PEEK).
-func campaignReadBounceEvents(host, user, pass string, sinceDays int) ([]campaignBounceEvent, error) {
-	host = strings.TrimSpace(host)
-	if host == "" || user == "" || pass == "" {
-		return nil, fmt.Errorf("sin credenciales IMAP")
-	}
-	imapHost := strings.Replace(host, "smtp", "imap", 1)
-	conn, err := tls.DialWithDialer(&net.Dialer{Timeout: 10 * time.Second}, "tcp", imapHost+":993", &tls.Config{ServerName: imapHost})
+func campaignReadBounceEvents(ctx context.Context, mailbox webmail.Config, sinceDays int) ([]campaignBounceEvent, error) {
+	user, pass := mailbox.User, mailbox.Password
+	conn, err := webmail.DialIMAP(ctx, mailbox, 64<<20)
 	if err != nil {
 		return nil, err
 	}
@@ -327,7 +322,11 @@ func (s *Server) syncCampaignBounces(ctx context.Context, restaurantID int, sinc
 	if strings.EqualFold(cfg.Provider, "gmail") || cfg.SMTPHost == "" {
 		return res, fmt.Errorf("sin buzon SMTP/IMAP configurado")
 	}
-	events, err := campaignReadBounceEvents(cfg.SMTPHost, cfg.SMTPUsername, cfg.SMTPPassword, sinceDays)
+	mailbox, err := cfg.mailbox()
+	if err != nil {
+		return res, err
+	}
+	events, err := campaignReadBounceEvents(ctx, mailbox, sinceDays)
 	if err != nil {
 		return res, err
 	}
