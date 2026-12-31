@@ -565,18 +565,19 @@ func (s *Server) handleBOBookingPatch(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	// Coordination id: special_booking_v1 - when the reservation_date moves to
-	// a non-special date and the booking still carries the special snapshot,
-	// clear is_special_booking/is_prereserva/special_json atomically.
+	// Coordination id: special_booking_v1 - a patch without `special` keeps the
+	// stored is_special_booking/is_prereserva/special_json; they are only
+	// dropped when the reservation_date moves to a non-special date.
 	if !input.SpecialTouched {
-		storedSpecial := strings.TrimSpace(anyToString(current["special_json"]))
-		if storedSpecial != "" {
+		keep := true
+		if next.ReservationDate != current["reservation_date"] {
 			settings, _, err := s.loadSpecialDateSettings(r.Context(), a.ActiveRestaurantID, next.ReservationDate)
-			if err == nil && settings == nil {
-				next.IsSpecialBooking = false
-				next.IsPrereserva = false
-				next.SpecialJSON = nil
-			}
+			keep = err != nil || settings != nil
+		}
+		if keep {
+			next.IsSpecialBooking, _ = current["is_special_booking"].(bool)
+			next.IsPrereserva, _ = current["is_prereserva"].(bool)
+			next.SpecialJSON = current["special_json"]
 		}
 	}
 
@@ -1813,13 +1814,14 @@ func (s *Server) recordBookingModificationsAfterPatch(ctx context.Context, resta
 	newPax := fmt.Sprintf("%d", next.PartySize)
 	maybe("party_size", oldPax, newPax)
 
-	oldStroll := fmt.Sprintf("%d", old["babyStrollers"].(int64))
+	// NULL counters (guest_count_flags_v1: the date did not ask) read as 0.
+	oldStroll, _ := old["babyStrollers"].(int64)
 	newStroll := fmt.Sprintf("%d", next.BabyStrollers)
-	maybe("strollers", oldStroll, newStroll)
+	maybe("strollers", fmt.Sprintf("%d", oldStroll), newStroll)
 
-	oldHC := fmt.Sprintf("%d", old["highChairs"].(int64))
+	oldHC, _ := old["highChairs"].(int64)
 	newHC := fmt.Sprintf("%d", next.HighChairs)
-	maybe("high_chairs", oldHC, newHC)
+	maybe("high_chairs", fmt.Sprintf("%d", oldHC), newHC)
 
 	oldRice := fmt.Sprintf("%v|%v", old["arroz_type"], old["arroz_servings"])
 	newRice := fmt.Sprintf("%v|%v", next.ArrozTypeJSON, next.ArrozServingsJSON)
