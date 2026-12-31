@@ -151,12 +151,17 @@ type Config struct {
 
 func Load() Config {
 	port := getenv("PORT", "8080")
+	// Never expose an additional public listener while staging a green slot.
+	bind := ""
+	if os.Getenv("NVC_LOOPBACK_ONLY") == "1" {
+		bind = "127.0.0.1"
+	}
 	defaultPull := getenv("BUNNY_PULL_BASE_URL", "https://villacarmenmedia.b-cdn.net")
 	defaultMembersPull := getenv("BUNNY_MEMBERS_PULL_BASE_URL", "https://herorestaurantmedia.b-cdn.net")
 	defaultKey := os.Getenv("BUNNY_STORAGE_ACCESS_KEY")
 
 	return Config{
-		Addr:                         ":" + port,
+		Addr:                         bind + ":" + port,
 		StaticDir:                    os.Getenv("STATIC_DIR"),
 		CORSAllowOrigins:             os.Getenv("CORS_ALLOW_ORIGINS"),
 		AdminToken:                   os.Getenv("ADMIN_TOKEN"),
