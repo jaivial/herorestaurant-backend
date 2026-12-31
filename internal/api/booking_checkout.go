@@ -377,7 +377,8 @@ func (s *Server) completeCheckout(r *http.Request, restaurantID int, publicID st
 	// webhook retry / success page redoes it. Crash after commit: completed
 	// with booking_id; retries return it (no second booking); notifications
 	// not yet sent stay unsent (at-most-once gate).
-	replay := r.Clone(ctx)
+	// The dates of the menu were checked when the checkout was created.
+	replay := r.Clone(withoutSpecialMenuSchedule(ctx))
 	replay.Form = row.Form
 	replay.PostForm = row.Form
 	replay.MultipartForm = nil

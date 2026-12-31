@@ -1075,6 +1075,7 @@ func (s *Server) handleBOGroupMenusV2Get(w http.ResponseWriter, r *http.Request)
 			"special_menu_sections":      specialSections,
 			"special_date":               s.loadMenuSpecialDate(r.Context(), a.ActiveRestaurantID, menuID),
 			"special_cta":                s.loadSpecialMenuCta(r.Context(), a.ActiveRestaurantID, menuID),
+			"special_schedule":           s.loadSpecialMenuSchedulePayload(r.Context(), a.ActiveRestaurantID, menuID),
 			"menu_preview_image_url":     menuPreviewURL,
 			"menu_preview_ai_requested":  menuPreviewAIRequested,
 			"menu_preview_ai_generating": menuPreviewAIGenerating,

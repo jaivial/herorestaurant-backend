@@ -125,8 +125,15 @@ func (s *Server) loadSpecialGroupMenuPrincipales(ctx context.Context, restaurant
 		menuIDs = append(menuIDs, menuID)
 	}
 	rows.Close()
+	closed, err := s.closedSpecialMenus(ctx, restaurantID)
+	if err != nil {
+		return out, err
+	}
 
 	for _, menuID := range menuIDs {
+		if closed[menuID] { // special_menu_schedule_v1
+			continue
+		}
 		// Same rule as the backoffice payload and the booking validation.
 		flags := s.loadSpecialMenuGroupBookingFlags(ctx, restaurantID, menuID)
 		if !flags.BookableAsGroupMenu() {

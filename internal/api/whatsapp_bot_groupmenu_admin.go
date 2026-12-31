@@ -155,6 +155,11 @@ func (s *Server) botGMenuResolve(ctx context.Context, q botGMenuQuerier, rid int
 	if err != nil || strings.TrimSpace(title) == "" {
 		return nil, errors.New("menú de grupo no válido o inactivo")
 	}
+	if in.MenuDeGrupoID != cur.MenuID {
+		if err := s.requireBookableSpecialMenu(ctx, rid, int64(in.MenuDeGrupoID)); err != nil {
+			return nil, err
+		}
+	}
 	// Strict pre-validation of principales against the menu allow-list
 	// (the panel silently skips unknown names; here they are an error).
 	allowed := map[string]bool{}

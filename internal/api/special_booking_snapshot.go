@@ -144,6 +144,8 @@ type specialDateMenuRecord struct {
 	// special-type menus take their principales from
 	// special_menu_section_principales. MenuType is the canonical numeric code.
 	MenuType int
+	// Closed: the menu is outside its dates (special_menu_schedule_v1).
+	Closed bool
 }
 
 // specialDateSettings carries the fields the snapshot helper needs from a
@@ -206,6 +208,10 @@ func (s *Server) loadSpecialDateSettings(ctx context.Context, restaurantID int, 
 		adelantoMethods = []string{}
 	}
 
+	closed, err := s.closedSpecialMenus(ctx, restaurantID)
+	if err != nil {
+		return nil, nil, err
+	}
 	rows, err := s.db.QueryContext(ctx, portableSQL(`
 		SELECT sdm.id, sdm.menu_id, sdm.custom_title, sdm.custom_image_url,
 		       sdm.adelanto_amount, sdm.price, sdm.position,
@@ -243,6 +249,7 @@ func (s *Server) loadSpecialDateSettings(ctx context.Context, restaurantID int, 
 			// Custom uploaded menus without an explicit price snap to 0.
 			rec.MenuPrice = 0
 		}
+		rec.Closed = closed[rec.MenuID.Int64]
 		out = append(out, rec)
 	}
 	if err := rows.Err(); err != nil {
@@ -352,6 +359,9 @@ func (s *Server) resolveSpecialBookingInput(
 		rec, ok := menusByID[m.SpecialDateMenuID]
 		if !ok {
 			return nil, nil, fmt.Errorf("Menú especial %d no disponible", m.SpecialDateMenuID)
+		}
+		if rec.Closed {
+			return nil, nil, errors.New(specialMenuClosedMessage)
 		}
 		// Coordination id: special_date_section_menus_v1 - a special-type menu
 		// is booked per section: one snapshot line per section, priced and

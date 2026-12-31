@@ -210,6 +210,7 @@ type publicMenuItemHome struct {
 type publicMenuItemSpecial struct {
 	publicMenuSEO
 	ID                  int64    `json:"id"`
+	Slug                string   `json:"slug,omitempty"` // scheduled menus only
 	MenuTitle           string   `json:"menu_title"`
 	MenuSubtitle        []string `json:"menu_subtitle"`
 	Comments            []string `json:"comments"`
@@ -230,6 +231,11 @@ type publicMenuItemSpecial struct {
 	// Coordination id: special_menu_completo_v1 - red "COMPLETO" ribbon over
 	// every section of the special menu page.
 	Completo bool `json:"completo"`
+	// Coordination id: special_menu_schedule_v1 - only on scheduled menus:
+	// open | full | alternative. The last one carries its own text.
+	PageState              string `json:"page_state,omitempty"`
+	AlternativeText        string `json:"alternative_text,omitempty"`
+	AlternativeTextEnglish string `json:"alternative_text_english,omitempty"`
 }
 
 // pageVisibility holds every per-restaurant public page toggle.
@@ -759,6 +765,7 @@ func (s *Server) handlePublicMenus(w http.ResponseWriter, r *http.Request) {
 	}
 
 	isHomePage := r.URL.Query().Get("home_page") == "true"
+	scheduled := s.publicSpecialMenuPages(r.Context(), restaurantID)
 
 	selectFields := "id, menu_title, menu_type, active, menu_subtitle, show_dish_images, show_section_tabs, show_menu_preview_image, menu_preview_image_path, special_menu_image_url, COALESCE(completo, 0)"
 	if !isHomePage {
@@ -839,6 +846,10 @@ func (s *Server) handlePublicMenus(w http.ResponseWriter, r *http.Request) {
 			if !IsPublicMenuTypeCode(menuType) {
 				continue
 			}
+			page, isScheduled := scheduled[menuID]
+			if isScheduled && !page.offered() {
+				continue
+			}
 
 			menus = append(menus, publicMenuItemHome{
 				publicMenuSEO:        seoByMenuID[menuID],
@@ -854,7 +865,7 @@ func (s *Server) handlePublicMenus(w http.ResponseWriter, r *http.Request) {
 				ShowMenuPreviewImage: showMenuPreviewImageInt != 0,
 				MenuPreviewImageURL:  s.publicMenuMediaURL(r.Context(), restaurantID, menuPreviewPathRaw.String),
 				SpecialMenuImageURL:  s.publicMenuMediaURL(r.Context(), restaurantID, specialImageURLRaw.String),
-				Completo:             completoInt != 0,
+				Completo:             completoInt != 0 || page.State == specialMenuFull,
 			})
 			homeMenuIDs = append(homeMenuIDs, menuID)
 		}
@@ -949,6 +960,10 @@ func (s *Server) handlePublicMenus(w http.ResponseWriter, r *http.Request) {
 		if !IsPublicMenuTypeCode(menuType) {
 			continue
 		}
+		page, isScheduled := scheduled[menuID]
+		if isScheduled && !page.offered() {
+			continue
+		}
 
 		beverage := map[string]any{
 			"type":             "no_incluida",
@@ -1018,7 +1033,7 @@ func (s *Server) handlePublicMenus(w http.ResponseWriter, r *http.Request) {
 			LegacySourceTable:    strings.ToUpper(strings.TrimSpace(legacySourceTable.String)),
 			CreatedAt:            createdAtRaw.String,
 			ModifiedAt:           modifiedAtRaw.String,
-			Completo:             completoInt != 0,
+			Completo:             completoInt != 0 || page.State == specialMenuFull,
 		}
 
 		menuIndexByID[menuID] = len(menus)
@@ -1270,6 +1285,22 @@ func (s *Server) handlePublicMenuByID(w http.ResponseWriter, r *http.Request, re
 		return
 	}
 
+	// Coordination id: special_menu_schedule_v1 - a scheduled menu answers with
+	// the result of the day, or 404 while its page is closed.
+	if page, ok := s.publicSpecialMenuPages(r.Context(), restaurantID)[menuID]; ok {
+		if !page.visible() {
+			httpx.WriteJSON(w, http.StatusNotFound, map[string]any{"success": false, "message": "Menu not found"})
+			return
+		}
+		menu, err := s.specialMenuPayload(r.Context(), restaurantID, page)
+		if err != nil {
+			httpx.WriteJSON(w, http.StatusInternalServerError, map[string]any{"success": false, "message": "Error fetching special menu"})
+			return
+		}
+		httpx.WriteJSON(w, http.StatusOK, map[string]any{"success": true, "menu": menu})
+		return
+	}
+
 	// First, get the menu type to determine response format
 	var menuType sql.NullInt64
 	logCheckpoint(r, "public_menu_by_id_db_query_started", "menu_id", menuIDParam)
@@ -1296,24 +1327,7 @@ func (s *Server) handlePublicMenuByID(w http.ResponseWriter, r *http.Request, re
 
 	// A special-type menu answers with the minimal response.
 	if MenuTypeFromAny(menuType) == MenuTypeSpecial {
-		var (
-			menuTitle          string
-			menuSubtitleRaw    sql.NullString
-			commentsRaw        sql.NullString
-			specialImageURL    sql.NullString
-			webPlacementRaw    sql.NullString
-			menuPublicActiveIn int
-			completoInt        int
-			createdAtRaw       sql.NullString
-			modifiedAtRaw      sql.NullString
-		)
-		err = s.db.QueryRowContext(r.Context(), portableSQL(`
-			SELECT menu_title, menu_subtitle, comments, special_menu_image_url,
-			       COALESCE(web_placement, 'inside_menus'), COALESCE(menu_public_active, 1),
-			       COALESCE(completo, 0), created_at, modified_at
-			FROM menus
-			WHERE id = ? AND restaurant_id = ?
-		`), menuID, restaurantID).Scan(&menuTitle, &menuSubtitleRaw, &commentsRaw, &specialImageURL, &webPlacementRaw, &menuPublicActiveIn, &completoInt, &createdAtRaw, &modifiedAtRaw)
+		menu, err := s.loadPublicSpecialMenu(r.Context(), restaurantID, menuID)
 		if err != nil {
 			httpx.WriteJSON(w, http.StatusInternalServerError, map[string]any{
 				"success": false,
@@ -1321,31 +1335,7 @@ func (s *Server) handlePublicMenuByID(w http.ResponseWriter, r *http.Request, re
 			})
 			return
 		}
-
-		httpx.WriteJSON(w, http.StatusOK, map[string]any{
-			"success": true,
-			"menu": publicMenuItemSpecial{
-				publicMenuSEO:       s.loadPublicMenuSEO(r.Context(), restaurantID, menuID),
-				ID:                  menuID,
-				MenuTitle:           menuTitle,
-				MenuSubtitle:        anySliceToStringList(decodeJSONOrFallback(menuSubtitleRaw.String, []any{})),
-				Comments:            anySliceToStringList(decodeJSONOrFallback(commentsRaw.String, []any{})),
-				SpecialMenuImageURL: s.publicMenuMediaURL(r.Context(), restaurantID, specialImageURL.String),
-				// Coordination id: special_menu_sections_v1
-				SpecialMenuSections: s.loadPublicSpecialMenuSections(r.Context(), restaurantID, menuID),
-				SpecialDate:         s.loadMenuSpecialDate(r.Context(), restaurantID, menuID),
-				SpecialCta:          s.loadPublicSpecialMenuCta(r.Context(), restaurantID, menuID),
-				// Coordination id: special_menu_visibility_v1
-				WebPlacement:     normalizedWebPlacement(webPlacementRaw.String),
-				MenuPublicActive: menuPublicActiveIn != 0,
-				// Coordination id: special_menu_lastmod_v1
-				CreatedAt:  createdAtRaw.String,
-				ModifiedAt: modifiedAtRaw.String,
-				// Coordination id: special_menu_completo_v1 - red "COMPLETO" ribbon over
-				// every section of the special menu page.
-				Completo: completoInt != 0,
-			},
-		})
+		httpx.WriteJSON(w, http.StatusOK, map[string]any{"success": true, "menu": menu})
 		return
 	}
 
@@ -1353,6 +1343,52 @@ func (s *Server) handlePublicMenuByID(w http.ResponseWriter, r *http.Request, re
 	// This would be the same as the full response in handlePublicMenus
 	logCheckpoint(r, "public_menu_by_id_response_sent", "menu_id", menuIDParam, "menu_type", strconv.Itoa(MenuTypeFromAny(menuType)))
 	s.handleFullPublicMenuByID(w, r, int64(restaurantID), menuID)
+}
+
+// loadPublicSpecialMenu builds the minimal public payload of a special menu.
+func (s *Server) loadPublicSpecialMenu(ctx context.Context, restaurantID int, menuID int64) (publicMenuItemSpecial, error) {
+	var (
+		menuTitle          string
+		menuSubtitleRaw    sql.NullString
+		commentsRaw        sql.NullString
+		specialImageURL    sql.NullString
+		webPlacementRaw    sql.NullString
+		menuPublicActiveIn int
+		completoInt        int
+		createdAtRaw       sql.NullString
+		modifiedAtRaw      sql.NullString
+	)
+	err := s.db.QueryRowContext(ctx, portableSQL(`
+		SELECT menu_title, menu_subtitle, comments, special_menu_image_url,
+		       COALESCE(web_placement, 'inside_menus'), COALESCE(menu_public_active, 1),
+		       COALESCE(completo, 0), created_at, modified_at
+		FROM menus
+		WHERE id = ? AND restaurant_id = ?
+	`), menuID, restaurantID).Scan(&menuTitle, &menuSubtitleRaw, &commentsRaw, &specialImageURL, &webPlacementRaw, &menuPublicActiveIn, &completoInt, &createdAtRaw, &modifiedAtRaw)
+	if err != nil {
+		return publicMenuItemSpecial{}, err
+	}
+	return publicMenuItemSpecial{
+		publicMenuSEO:       s.loadPublicMenuSEO(ctx, restaurantID, menuID),
+		ID:                  menuID,
+		MenuTitle:           menuTitle,
+		MenuSubtitle:        anySliceToStringList(decodeJSONOrFallback(menuSubtitleRaw.String, []any{})),
+		Comments:            anySliceToStringList(decodeJSONOrFallback(commentsRaw.String, []any{})),
+		SpecialMenuImageURL: s.publicMenuMediaURL(ctx, restaurantID, specialImageURL.String),
+		// Coordination id: special_menu_sections_v1
+		SpecialMenuSections: s.loadPublicSpecialMenuSections(ctx, restaurantID, menuID),
+		SpecialDate:         s.loadMenuSpecialDate(ctx, restaurantID, menuID),
+		SpecialCta:          s.loadPublicSpecialMenuCta(ctx, restaurantID, menuID),
+		// Coordination id: special_menu_visibility_v1
+		WebPlacement:     normalizedWebPlacement(webPlacementRaw.String),
+		MenuPublicActive: menuPublicActiveIn != 0,
+		// Coordination id: special_menu_lastmod_v1
+		CreatedAt:  createdAtRaw.String,
+		ModifiedAt: modifiedAtRaw.String,
+		// Coordination id: special_menu_completo_v1 - red "COMPLETO" ribbon over
+		// every section of the special menu page.
+		Completo: completoInt != 0,
+	}, nil
 }
 
 func (s *Server) handleFullPublicMenuByID(w http.ResponseWriter, r *http.Request, restaurantID int64, menuID int64) {
@@ -1793,6 +1829,7 @@ func (s *Server) handlePublicMenusSidebar(w http.ResponseWriter, r *http.Request
 		return
 	}
 
+	scheduled := s.publicSpecialMenuPages(r.Context(), restaurantID)
 	seoByMenuID := s.loadPublicMenuSEOMap(r.Context(), restaurantID)
 	rows, err := s.db.QueryContext(r.Context(), portableSQL(`
 		SELECT id, menu_title, COALESCE(menu_type, 1), COALESCE(legacy_source_table, ''),
@@ -1852,18 +1889,28 @@ func (s *Server) handlePublicMenusSidebar(w http.ResponseWriter, r *http.Request
 		if menuPublicActive == 0 {
 			continue
 		}
+		// Coordination id: special_menu_schedule_v1 - the nav links every page
+		// that is visible today, with the title that page shows.
+		slug := buildPublicMenuSlug(menuTitle, menuID)
+		page, isScheduled := scheduled[menuID]
+		if isScheduled && !page.visible() {
+			continue
+		}
+		if page.State == specialMenuAlternative {
+			menuTitle, completoInt = page.AltTitle, 0
+		}
 
 		menus = append(menus, publicMenuSidebarItem{
 			publicMenuSEO:     seoByMenuID[menuID],
 			ID:                menuID,
-			Slug:              buildPublicMenuSlug(menuTitle, menuID),
+			Slug:              slug,
 			MenuTitle:         menuTitle,
 			MenuType:          menuType,
 			MenuTypeName:      MenuTypeName(menuType),
 			Active:            true, // All results are active due to WHERE clause
 			WebPlacement:      normalizedWebPlacement(webPlacementRaw),
 			LegacySourceTable: strings.ToUpper(strings.TrimSpace(legacySourceTable)),
-			Completo:          completoInt != 0,
+			Completo:          completoInt != 0 || page.State == specialMenuFull,
 		})
 	}
 
@@ -1902,6 +1949,7 @@ type publicSidebarSection struct {
 // loadPublicVisibleSections returns sections flagged public_page_active that
 // belong to an active, publicly visible menu.
 func (s *Server) loadPublicVisibleSections(r *http.Request, restaurantID int) ([]publicSidebarSection, error) {
+	scheduled := s.publicSpecialMenuPages(r.Context(), restaurantID)
 	seoByMenuID := s.loadPublicMenuSEOMap(r.Context(), restaurantID)
 	rows, err := s.db.QueryContext(r.Context(), portableSQL(`
 		SELECT sec.id, sec.menu_id, sec.title, sec.section_kind,
@@ -1923,6 +1971,9 @@ func (s *Server) loadPublicVisibleSections(r *http.Request, restaurantID int) ([
 		var menuTitle string
 		if err := rows.Scan(&sec.ID, &sec.MenuID, &sec.Title, &sec.Kind, &sec.WebPlacement, &menuTitle); err != nil {
 			return nil, err
+		}
+		if page, ok := scheduled[sec.MenuID]; ok && !page.offered() {
+			continue
 		}
 		sec.Kind = normalizeV2SectionKind(sec.Kind)
 		sec.WebPlacement = normalizeV2SectionWebPlacement(sec.WebPlacement)
@@ -1948,6 +1999,7 @@ func (s *Server) handlePublicMenusHome(w http.ResponseWriter, r *http.Request) {
 	}
 
 	logCheckpoint(r, "home_menus_db_query_started", "restaurant_id", strconv.Itoa(restaurantID))
+	scheduled := s.publicSpecialMenuPages(r.Context(), restaurantID)
 	seoByMenuID := s.loadPublicMenuSEOMap(r.Context(), restaurantID)
 	rows, err := s.db.QueryContext(r.Context(), portableSQL(`
 		SELECT id, menu_title, menu_type, active, menu_subtitle,
@@ -1999,6 +2051,10 @@ func (s *Server) handlePublicMenusHome(w http.ResponseWriter, r *http.Request) {
 		if !IsPublicMenuTypeCode(menuType) {
 			continue
 		}
+		page, isScheduled := scheduled[menuID]
+		if isScheduled && !page.offered() {
+			continue
+		}
 
 		menus = append(menus, publicMenuItemHome{
 			publicMenuSEO:        seoByMenuID[menuID],
@@ -2011,7 +2067,7 @@ func (s *Server) handlePublicMenusHome(w http.ResponseWriter, r *http.Request) {
 			MenuSubtitle:         anySliceToStringList(decodeJSONOrFallback(menuSubtitleRaw.String, []any{})),
 			ShowMenuPreviewImage: showMenuPreviewImageInt != 0,
 			MenuPreviewImageURL:  s.publicMenuMediaURL(r.Context(), restaurantID, menuPreviewPathRaw.String),
-			Completo:             completoInt != 0,
+			Completo:             completoInt != 0 || page.State == specialMenuFull,
 		})
 	}
 

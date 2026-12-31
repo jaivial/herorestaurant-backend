@@ -2,7 +2,7 @@ package api
 
 import "testing"
 
-func TestIncompleteSeoSlug(t *testing.T) {
+func TestIncompleteSeoSlugInANewRoute(t *testing.T) {
 	cases := []struct {
 		stored, name string
 		want         bool
@@ -17,7 +17,8 @@ func TestIncompleteSeoSlug(t *testing.T) {
 		{"arroz-a-banda", "Arroz del senyoret", false}, // renamed: keeps its URL
 	}
 	for _, c := range cases {
-		if got := incompleteSeoSlug(c.stored, c.name); got != c.want {
+		row := seoRouteRow{id: 1, entityType: seoItemTypeDish, slug: c.stored}
+		if got := newSeoSlugOwners([]seoRouteRow{row}).incomplete(row, c.name); got != c.want {
 			t.Fatalf("%s/%q = %v", c.stored, c.name, got)
 		}
 	}

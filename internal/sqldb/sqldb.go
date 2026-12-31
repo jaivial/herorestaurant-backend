@@ -228,6 +228,17 @@ func IsUniqueViolation(err error) bool {
 	return false
 }
 
+// IsDeadlock: PG 40P01 (deadlock_detected), MySQL 1213. The engine rolled the
+// transaction back, so the caller can run it again.
+func IsDeadlock(err error) bool {
+	var pg *pgconn.PgError
+	if errors.As(err, &pg) {
+		return pg.Code == "40P01"
+	}
+	var my *mysql.MySQLError
+	return errors.As(err, &my) && my.Number == 1213
+}
+
 // TxAdvisoryLock takes a transaction-scoped lock (released at commit or
 // rollback) - the PG replacement of GET_LOCK, which needs a pinned session.
 func TxAdvisoryLock(ctx context.Context, tx *sql.Tx, key int64) error {
