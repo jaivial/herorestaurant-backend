@@ -351,6 +351,16 @@ func (s *Server) prepareFrontBooking(r *http.Request, restaurantID int) (*prepar
 		isPrereserva     bool
 		specialJSON      any
 	)
+	// Coordination id: special_menu_schedule_v1 - while every menu of a special
+	// day is outside its dates the day takes no bookings at all.
+	if _, menus, sErr := s.loadSpecialDateSettings(r.Context(), restaurantID, resDate); sErr == nil && specialDateMenusClosed(menus) {
+		log.Printf("[special_menu_schedule_v1] booking_refused restaurant=%d date=%s", restaurantID, resDate)
+		return nil, &frontBookingError{Status: http.StatusConflict, Body: map[string]any{
+			"success":    false,
+			"message":    specialMenuClosedMessage,
+			"error_code": "SPECIAL_MENU_CLOSED",
+		}}
+	}
 	specialRaw := strings.TrimSpace(r.FormValue("special_json"))
 	if specialRaw != "" {
 		var req specialBookingReq
@@ -1186,6 +1196,9 @@ func (s *Server) fetchActiveGroupMenuTitleAndPrincipales(r *http.Request, menuID
 	var principales sql.NullString
 	err = s.db.QueryRowContext(r.Context(), portableSQL("SELECT menu_title, principales FROM menus WHERE restaurant_id = ? AND id = ? AND active = 1 LIMIT 1"), restaurantID, menuID).Scan(&t, &principales)
 	if err != nil {
+		return "", "", err
+	}
+	if err := s.requireBookableSpecialMenu(r.Context(), restaurantID, int64(menuID)); err != nil {
 		return "", "", err
 	}
 	return t, principales.String, nil

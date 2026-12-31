@@ -42,6 +42,9 @@ func (s *Server) botToolGetSpecialDateInfo(ctx context.Context, restaurantID int
 	}
 	menuPayload := make([]map[string]any, 0, len(menus))
 	for _, m := range menus {
+		if m.Closed { // special_menu_schedule_v1
+			continue
+		}
 		entry := map[string]any{
 			"special_date_menu_id": m.ID,
 			"position":             m.Position,
@@ -88,6 +91,10 @@ func (s *Server) botToolGetSpecialDateInfo(ctx context.Context, restaurantID int
 	}
 	if settings.AdelantoUnifiedAmount != nil {
 		payload["adelanto_unified_amount"] = *settings.AdelantoUnifiedAmount
+	}
+	if specialDateMenusClosed(menus) { // special_menu_schedule_v1
+		payload["bookings_closed"] = true
+		payload["instruction"] = "Las reservas para esta fecha no están abiertas: díselo al cliente y no le envíes el enlace de reserva."
 	}
 	return botJSON(payload), nil
 }

@@ -27,6 +27,14 @@ func (s *Server) handlePublicMenuBySlug(w http.ResponseWriter, r *http.Request) 
 		httpx.WriteJSON(w, http.StatusBadRequest, map[string]any{"success": false, "message": "Invalid menu slug"})
 		return
 	}
+	// Coordination id: special_menu_schedule_v1 - the page of a scheduled menu
+	// can be visible while the menu itself is switched off.
+	for id, page := range s.publicSpecialMenuPages(r.Context(), restaurantID) {
+		if page.SEOSlug == slug {
+			s.handlePublicMenuByID(w, r, restaurantID, strconv.FormatInt(id, 10))
+			return
+		}
+	}
 	var menuID int64
 	err = s.db.QueryRowContext(r.Context(), portableSQL(`SELECT id FROM menus WHERE `+activePublicMenuWhere()+sqlFragment(` AND seo_slug = ? LIMIT 1`, ` AND app.norm_ascii(seo_slug) = app.norm_ascii(?) LIMIT 1`)), restaurantID, slug).Scan(&menuID)
 	if err != nil {
