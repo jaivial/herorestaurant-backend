@@ -10,7 +10,9 @@ package api
 //	page closed (outside page_from..page_until, or the menu is switched off)
 //	    -> page_off: redirect (default) | alternative | gone
 //	page visible, menu outside menu_from..menu_until
-//	    -> menu_off: full | alternative | redirect | gone
+//	    -> menu_off: full | alternative | redirect | gone. "full" only applies
+//	       once the menu is over: a menu that has not started is not sold out,
+//	       so it shows the alternative content, or redirects without one
 //	page visible, menu inside its dates
 //	    -> open: shown and bookable as always
 //
@@ -125,6 +127,11 @@ func (c specialMenuSchedule) stateOn(day string) string {
 	switch {
 	case !specialDayInRange(day, c.PageFrom, c.PageUntil):
 		return c.PageOff
+	case day < c.MenuFrom && c.MenuOff == specialMenuFull:
+		if c.AltTitle != "" && c.AltText != "" {
+			return specialMenuAlternative
+		}
+		return specialMenuRedirect
 	case !specialDayInRange(day, c.MenuFrom, c.MenuUntil):
 		return c.MenuOff
 	}
@@ -264,7 +271,9 @@ func (s *Server) specialMenuPayload(ctx context.Context, restaurantID int, page 
 		menu, err := s.loadPublicSpecialMenu(ctx, restaurantID, page.ID)
 		menu.Slug, menu.PageState = buildPublicMenuSlug(page.Title, page.ID), page.State
 		if page.State == specialMenuFull {
-			menu.Completo, menu.SpecialCta = true, nil
+			// The linked special date may already be next year's, while the
+			// texts and prices are still those of the menu that is over.
+			menu.Completo, menu.SpecialCta, menu.SpecialDate = true, nil, nil
 		}
 		return menu, err
 	}

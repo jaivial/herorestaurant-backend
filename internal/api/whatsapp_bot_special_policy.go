@@ -44,6 +44,9 @@ type botSpecialDatePolicy struct {
 	// FreeSeats is nil when the capacity could not be read.
 	FreeSeats *int `json:"free_seats,omitempty"`
 	IsFull    bool `json:"is_full"`
+	// BookingsClosed: every menu of the date is outside its dates, so nothing
+	// takes bookings, web or WhatsApp (special_menu_schedule_v1).
+	BookingsClosed bool `json:"bookings_closed,omitempty"`
 }
 
 // botFits reports whether a party (0 = size unknown) still fits the date.
@@ -106,6 +109,9 @@ func (s *Server) botLoadSpecialDatePolicy(ctx context.Context, restaurantID int,
 				p.MenuTitles = append(p.MenuTitles, strings.TrimSpace(t))
 			}
 		}
+	}
+	if s.closedSpecialDates(ctx, restaurantID)[p.Date] {
+		p.BookingsClosed, p.PrereservaOpenNow, p.BookingURL, p.MenuTitles = true, false, "", nil
 	}
 	return &p
 }
@@ -185,7 +191,7 @@ func (s *Server) botSpecialPolicyOperation(ctx context.Context, restaurantID int
 			if p := s.botLoadSpecialDatePolicy(ctx, restaurantID, dateISO); p != nil {
 				// Coordination id: special_date_whatsapp_only_v1 - booked by the
 				// team over WhatsApp: the request goes to the management group.
-				if p.WhatsAppOnly && p.botFits(in.People) {
+				if p.WhatsAppOnly && !p.BookingsClosed && p.botFits(in.People) {
 					return true, s.botManagementHandoff(ctx, restaurantID, msg, tenant, "", "special_date_whatsapp_only", name)
 				}
 				return true, s.botSendPrereservaLink(ctx, restaurantID, msg, tenant, p, name, in.People)
@@ -249,7 +255,10 @@ func (s *Server) botManagementHandoff(ctx context.Context, restaurantID int, msg
 func (s *Server) botSendPrereservaLink(ctx context.Context, restaurantID int, msg botWebhookMessage, tenant botTenantConfig, p *botSpecialDatePolicy, operation string, party int) string {
 	reason, text := "special_date_web_only", botPrereservaLinkText(p)
 	instruction := "NO se ha creado ninguna reserva: el cliente ya ha recibido el enlace de la web para esa fecha especial. No envíes otro mensaje salvo que tenga otra pregunta."
-	if !p.botFits(party) {
+	if p.BookingsClosed {
+		reason, text = "special_date_closed", botSpecialDateClosedText(p, msg.Language)
+		instruction = "NO se ha creado ninguna reserva: las reservas para esa fecha no están abiertas y el cliente ya ha sido avisado. No envíes otro mensaje salvo que tenga otra pregunta."
+	} else if !p.botFits(party) {
 		reason, text = "special_date_full", botSpecialDateFullText(p, party, msg.Language)
 		instruction = "NO se ha creado ninguna reserva: la fecha especial está COMPLETA y el cliente ya ha sido avisado. No envíes otro mensaje salvo que tenga otra pregunta."
 	}
@@ -302,6 +311,23 @@ func botSpecialDateFullText(p *botSpecialDatePolicy, party int, lang string) str
 	return "Lo sentimos, el *" + botFormatISODateES(p.Date) + "* (*" + p.Title + "*) " + full + ". Si quieres, te ayudo a buscar otro día 😊"
 }
 
+// botSpecialDateClosedText is the customer notice for a special date whose
+// menus are outside their dates (special_menu_schedule_v1).
+func botSpecialDateClosedText(p *botSpecialDatePolicy, lang string) string {
+	if lang == "en" || lang == "other" {
+		day := p.Date
+		if t, err := time.Parse("2006-01-02", p.Date); err == nil {
+			day = t.Format("Monday, 2 January 2006")
+		}
+		return "Bookings for *" + day + "* (*" + p.Title + "*) are not open. If you like, I can help you find another day 😊"
+	}
+	return "Las reservas para el *" + botFormatISODateES(p.Date) + "* (*" + p.Title + "*) no están abiertas. Si quieres, te ayudo a buscar otro día 😊"
+}
+
+func botSpecialDateClosedInstruction(p *botSpecialDatePolicy) string {
+	return "RESERVAS CERRADAS: las reservas para " + p.Title + " (" + botFormatISODateES(p.Date) + ") no están abiertas. Díselo claramente desde la primera frase: NUNCA digas que puede reservar o pre-reservar esa fecha, ni que está completa, y NO envíes el enlace de reserva ni prometas cuándo se abrirán. Ofrécele buscar otra fecha (compruébala con get_date_overview)."
+}
+
 // botSpecialDateFullInstruction is the tool/route instruction for a special
 // date with no room left (wa_bot_special_date_full_v1). Prod 2026-10-30: the
 // tools said free_seats=0 for the Comida de Navidad (176/125 pax) but every
@@ -320,6 +346,10 @@ func (s *Server) botSpecialDateRouteDirective(ctx context.Context, restaurantID 
 	p := s.botLoadSpecialDatePolicy(ctx, restaurantID, d.SpecialDate)
 	if p == nil {
 		return d.Directive
+	}
+	if p.BookingsClosed {
+		botCheckpoint("special_menu_schedule_v1", "restaurant_id=%d date=%s directive=closed", restaurantID, p.Date)
+		return botSpecialDateClosedInstruction(p)
 	}
 	if p.IsFull {
 		botCheckpoint("wa_bot_special_date_full_v1", "restaurant_id=%d date=%s directive=full", restaurantID, p.Date)

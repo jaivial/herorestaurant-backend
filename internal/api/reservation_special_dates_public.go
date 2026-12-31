@@ -277,6 +277,9 @@ func (s *Server) handlePublicSpecialDateGet(w http.ResponseWriter, r *http.Reque
 	if maxPerTable.Valid {
 		resp["max_per_table"] = maxPerTable.Int64
 	}
+	if s.closedSpecialDates(r.Context(), restaurantID)[date] { // special_menu_schedule_v1
+		resp["bookings_closed"] = true
+	}
 	// Coordination id: special_date_whatsapp_only_v1
 	if whatsAppOnly != 0 {
 		resp["whatsapp_only"] = true

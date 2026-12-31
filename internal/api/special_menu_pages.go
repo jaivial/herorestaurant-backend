@@ -81,6 +81,10 @@ func (s *Server) specialPagesFor(r *http.Request) *specialPagesSnapshot {
 		if len(pages) > 0 {
 			next.sidebar = capturePublicMenus(r, restaurantID, s.handlePublicMenusSidebar)
 			next.home = capturePublicMenus(r, restaurantID, s.handlePublicMenusHome)
+			// A visitor who hangs up leaves the lists empty: never cache them.
+			if r.Context().Err() != nil || next.sidebar == nil || next.home == nil {
+				return next
+			}
 		}
 		c.snapshot = next
 	}
@@ -281,6 +285,8 @@ func (snap *specialPagesSnapshot) document(body string, live any) string {
 			}
 			if !page.visible() {
 				body = dropElementWithLink(body, link, "<li", "</li>")
+			} else if page.State != specialMenuOpen {
+				body = dropOtherProposal(body, link)
 			}
 		}
 	}
@@ -290,9 +296,23 @@ func (snap *specialPagesSnapshot) document(body string, live any) string {
 	}
 	script := `<script data-coordination-id="special_menu_schedule_v1">(function(d,l){if(!d)return;` +
 		`if(d.sidebar&&l.sidebar)d.sidebar.menus=l.sidebar;if(d.homeMenus&&l.home)d.homeMenus=l.home;` +
-		`for(var id in l.states){var m=d.menus&&d.menus[id],s=l.states[id];if(!m)continue;if(s==="full")m.completo=true;else if(s!=="open")delete d.menus[id]}` +
+		`for(var id in l.states){var m=d.menus&&d.menus[id],s=l.states[id];if(!m)continue;if(s==="full"){m.completo=true;m.special_date=m.special_cta=null}else if(s!=="open")delete d.menus[id]}` +
 		`if(l.menu)d.liveMenu=l.menu})(window.__VILLACARMEN_DATA__,` + string(data) + `)</script>` + "\n    "
 	return strings.Replace(body, `<script type="module"`, script+`<script type="module"`, 1)
+}
+
+// dropOtherProposal removes the link from "Otras propuestas" of the other
+// special menus, which only offer what can be booked; the nav keeps it.
+func dropOtherProposal(body, link string) string {
+	start := strings.Index(body, `data-testid="public-special-menu-practical-others"`)
+	if start < 0 {
+		return body
+	}
+	size := strings.Index(body[start:], "</ul>")
+	if size < 0 {
+		return body
+	}
+	return body[:start] + dropElementWithLink(body[start:start+size], link, "<li", "</li>") + body[start+size:]
 }
 
 // dropElementWithLink removes every element that contains the link. Neither
@@ -438,7 +458,9 @@ func specialMenuHTML(menu publicMenuItemSpecial, lang string) string {
 		}
 		b.WriteString(`</article>`)
 	}
-	b.WriteString(`</div></div></section></div><section class="container menu-seo-content editorial-faq">`)
+	b.WriteString(`</div></div></section>`)
+	specialMenuPracticalHTML(&b, menu, lang)
+	b.WriteString(`</div><section class="container menu-seo-content editorial-faq">`)
 	for _, paragraph := range specialMenuParagraphs(editorialSameLanguage(menu.SEOIntro, menu.SEOIntroEnglish, lang)) {
 		text(`<p>`, paragraph, `</p>`)
 	}
@@ -448,6 +470,39 @@ func specialMenuHTML(menu publicMenuItemSpecial, lang string) string {
 	}
 	b.WriteString(`</section>`)
 	return b.String()
+}
+
+// specialMenuPracticalHTML mirrors the facts of SpecialMenuPractical.
+func specialMenuPracticalHTML(b *strings.Builder, menu publicMenuItemSpecial, lang string) {
+	say := func(es, en string) string { return editorialSameLanguage(es, en, lang) }
+	fact := func(label, value string) {
+		b.WriteString(`<li><strong>` + label + `: </strong>` + html.EscapeString(value) + `</li>`)
+	}
+	fmt.Fprintf(b, `<section class="section container specialMenuPractical"><h2>%s</h2><ul class="specialMenuPracticalList">`, say("Información práctica", "Practical information"))
+	if menu.SpecialDate != nil {
+		if day, err := time.Parse("2006-01-02", menu.SpecialDate.Date); err == nil {
+			value := say(botFormatSpanishDate(day), day.Format("Monday 2 January 2006"))
+			if menu.SpecialDate.Title != "" {
+				value += " · " + menu.SpecialDate.Title
+			}
+			fact(say("Fecha", "Date"), value)
+		}
+	}
+	var prices []string
+	for _, section := range menu.SpecialMenuSections {
+		if section.Price != nil {
+			prices = append(prices, firstNonEmpty(section.Title, menu.MenuTitle)+": "+editorialEuro(*section.Price)+" € "+say("por persona", "per person"))
+		}
+	}
+	if len(prices) > 0 {
+		fact(say("Precios", "Prices"), strings.Join(prices, " · "))
+	}
+	if menu.SpecialDate != nil && menu.SpecialDate.PrereservaEnabled && !menu.Completo {
+		fact(say("Reserva", "Booking"), say("para esta fecha es necesaria una prerreserva.", "a pre-booking is required for this date."))
+	}
+	fact(say("Alergias e intolerancias", "Allergies and intolerances"), say("indícalas al reservar o escríbenos por WhatsApp y te confirmamos las opciones disponibles.", "tell us when booking or message us on WhatsApp and we will confirm the available options."))
+	fact(say("Dónde", "Where"), say("Alquería Villa Carmen, C/ Sequia de Rascanya, 2, 46470 Catarroja (Valencia), con aparcamiento junto al restaurante.", "Alquería Villa Carmen, C/ Sequia de Rascanya, 2, 46470 Catarroja (Valencia), with parking next to the restaurant."))
+	b.WriteString(`</ul></section>`)
 }
 
 // fillSpecialShell replaces the tokens the prerender left in the shell: HTML
