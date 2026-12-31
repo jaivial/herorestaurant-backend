@@ -1814,13 +1814,14 @@ func (s *Server) recordBookingModificationsAfterPatch(ctx context.Context, resta
 	newPax := fmt.Sprintf("%d", next.PartySize)
 	maybe("party_size", oldPax, newPax)
 
-	oldStroll := fmt.Sprintf("%d", old["babyStrollers"].(int64))
+	// NULL counters (guest_count_flags_v1: the date did not ask) read as 0.
+	oldStroll, _ := old["babyStrollers"].(int64)
 	newStroll := fmt.Sprintf("%d", next.BabyStrollers)
-	maybe("strollers", oldStroll, newStroll)
+	maybe("strollers", fmt.Sprintf("%d", oldStroll), newStroll)
 
-	oldHC := fmt.Sprintf("%d", old["highChairs"].(int64))
+	oldHC, _ := old["highChairs"].(int64)
 	newHC := fmt.Sprintf("%d", next.HighChairs)
-	maybe("high_chairs", oldHC, newHC)
+	maybe("high_chairs", fmt.Sprintf("%d", oldHC), newHC)
 
 	oldRice := fmt.Sprintf("%v|%v", old["arroz_type"], old["arroz_servings"])
 	newRice := fmt.Sprintf("%v|%v", next.ArrozTypeJSON, next.ArrozServingsJSON)
