@@ -156,6 +156,15 @@ func (h *seoLiveIndex) serveItemPath(w http.ResponseWriter, r *http.Request) {
 	}
 	if target, ok := snapshot.redirects[bare]; ok {
 		prefix := strings.TrimSuffix(path, bare)
+		// Coordination id: seo_item_slug_repair_v1 - the pages are prerendered,
+		// so a slug changed after the build has no HTML yet. Until the next
+		// build the old page keeps answering 200 instead of a 301 to a 404
+		// (or to itself, when the image still has the opposite redirect).
+		if seoLiveItemPath(target) != "" && !h.hasPage(prefix+target) && h.hasPage(path) {
+			log.Printf("[seo_live_index_v1] 301 on hold until the next build %s -> %s", path, prefix+target)
+			h.next.ServeHTTP(w, r)
+			return
+		}
 		log.Printf("[seo_live_index_v1] 301 %s -> %s", path, prefix+target)
 		seoRedirect(w, r, prefix+target)
 		return
