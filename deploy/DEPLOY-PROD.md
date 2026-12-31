@@ -6,15 +6,15 @@ del host) queda retirado de este host una vez ejecutado el cutover.
 ## Arquitectura final
 
 ```
-Internet → nginx :443 alqueriavillacarmen.com → http://127.0.0.1:8080
+Internet → nginx :443 alqueriavillacarmen.com → nvc_web (127.0.0.1:8080)
               └─ contenedor backend Go (network host)
                  · SPA preact compilada (STATIC_DIR=/app/static, dist embebida en imagen)
                  · /api/* (públicos + admin legacy)
                  · endpoints legacy raíz (confirm_reservation.php, cancel_reservation.php, ...)
 
 Internet → nginx :443 backoffice.alqueriavillacarmen.com (cert Let's Encrypt)
-              ├─ /bot/  → http://127.0.0.1:8080   (webhooks Evolution)
-              └─ resto  → http://127.0.0.1:3011   (contenedor backoffice SSR prod)
+              ├─ /bot/  → nvc_web (127.0.0.1:8080)     (webhooks Evolution)
+              └─ resto  → nvc_panel (127.0.0.1:3011)   (contenedor backoffice SSR prod)
                  · SSR vike + proxy interno /api/admin → BACKEND_ORIGIN (:8080)
                  · WS fichaje (/api/admin/fichaje/ws)
 
@@ -36,60 +36,98 @@ DNS (Bunny): backoffice.alqueriavillacarmen.com A → 65.109.100.94
 |---|---|
 | `Dockerfile.prod` | Imagen backend: build preact dist + build Go + runtime alpine. Context = raíz multi-repo (`/var/www/newvillacarmen`). |
 | `Dockerfile.prod.dockerignore` | Whitelist del context (solo backend/go.mod,go.sum,cmd,internal + preactvillacarmen/frontend). |
-| `deploy/docker-compose.prod.yml` | Compose prod (`newvillacarmen-prod`): backend + backoffice, network host. |
-| `deploy/nginx/alqueriavillacarmen.conf` | Vhost cutover (todo → :8080). |
-| `deploy/nginx/backoffice.alqueriavillacarmen.conf` | Vhost backoffice nuevo (:3011, /bot/ → :8080). |
+| `deploy/docker-compose.prod.yml` | Compose prod (`newvillacarmen-prod`): bot-pipeline y laya-heads. El backend y el backoffice solo se crean aquí en un servidor vacío. |
+| `deploy/release-backend-prod.sh` | Publicar el backend y la web (y el backoffice con `--backoffice`). |
+| `deploy/bluegreen/` | La herramienta que publica sin cortes; la usa también el repo del backoffice. |
+| `deploy/nginx/nvc-upstreams.conf` | Puertos en uso de la web y del panel. |
+| `deploy/nginx/alqueriavillacarmen.conf` | Vhost de la web (todo → `nvc_web`). |
+| `deploy/nginx/backoffice.alqueriavillacarmen.conf` | Vhost del backoffice (`nvc_panel`; /bot/ → `nvc_web`). |
 | `.env.prod.example` | Template de secrets del backend (copiar a `.env.prod`, sin commitear). |
 
-Repo `backofficereact`: `Dockerfile.prod` (build vike + runtime bun) y
-`.env.prod.example`.
+Repo `backofficereact`: `Dockerfile.prod` (build vike + runtime bun),
+`.env.prod.example` y `deploy/release-backoffice-prod.sh`.
 
-## Release con gate (recomendado)
+## Publicar
 
-`deploy/release-backend-prod.sh` y `deploy/release-backoffice-prod.sh` hacen
-un despliegue con las protecciones que el runbook manual no cubre:
-
-- **Contexto cerrado**: se construye desde una exportacion inmutable del ref
-  exacto (`git archive`), no desde un arbol que se mueva. El contexto de
-  `docker build` se captura al empezar, asi que un build iniciado antes de un
-  commit construye el commit anterior sin avisar.
-- **Gate de contenido antes de tocar nada**: la imagen tiene que llevar los
-  sentinels del fix (los mensajes de error de los guards, no los nombres de
-  las funciones: un rename no puede borrar el mensaje, y si el nombre). Si
-  falta alguno, aborta sin parar el contenedor.
-- **El contenedor vivo es la verdad, no el tag**: se comparan y, si un build
-  tardio movio el tag de produccion, se corrige al final.
-- **Env verbatim**: se captura el env del contenedor vivo entero, y se
-  comprueban las variables criticas del contenedor nuevo antes de seguir.
-- **Rollback preparado antes**: la imagen rodante queda etiquetada y el
-  contenedor viejo se conserva hasta que el nuevo responde.
+Una sola herramienta, `deploy/bluegreen`, publica el backend (con la web), el backoffice o los dos
+**sin cortes**. Es la única forma de publicar. En el servidor, con el usuario normal (sin `sudo`
+delante: la contraseña la pide `sudo` a quien ejecuta), dentro de tmux y con los checkouts de
+`backend` y `backoffice` al día, que es de donde salen los scripts:
 
 ```bash
-# backend (contexto multi-repo: backend/ + preactvillacarmen/)
-sudo deploy/release-backend-prod.sh origin/main
+tmux new -A -s publicar
+cd /var/www/newvillacarmen/backend
 
-# backoffice (su propio repo)
-sudo deploy/release-backoffice-prod.sh origin/dev
+deploy/release-backend-prod.sh COMMIT                      # backend y web
+deploy/release-backend-prod.sh COMMIT --backoffice=COMMIT  # backend, web y backoffice
+../backoffice/deploy/release-backoffice-prod.sh COMMIT     # solo backoffice
+
+deploy/release-backend-prod.sh estado
+deploy/release-backend-prod.sh cerrar    # al darlo todo por bueno
+deploy/release-backend-prod.sh volver    # vuelta atrás, también sin cortes
 ```
 
-Un gate que no se ha probado en los dos sentidos no es un gate: antes de
-confiar en el, pasale una imagen sin los sentinels y comprueba que la
-rechaza.
+- `COMMIT` tiene que ser la cabeza de `main`; sin él se toma la que haya. Queda fijado para toda la
+  publicación. La web entra en la imagen del backend: también es la cabeza de su `main`
+  (`--web=COMMIT` para fijarla).
+- `--sufijo=NOMBRE` cambia el nombre de los contenedores y etiquetas de esa publicación (por
+  defecto, la fecha y la hora).
+- `cerrar`, `volver` y `estado` valen para cualquiera de las tres: actúan sobre la última.
+- **Si se para a mitad, la web no se corta: se repite la misma orden y sigue donde estaba.**
 
-## Redeploys futuros
+| Paso | Qué hace | Palabra que pide |
+|---|---|---|
+| 1. Comprobar | nginx, contenedores, espacio, memoria, conexiones, campañas y migraciones. No escribe | `MIGRADO`, `SEGUIR` si hace falta |
+| 2. Copiar la base | `~/backups/nvc-pre-SUFIJO-*.dump`, leída entera | `PREPARAR` (pasos 2 a 4) |
+| 3. Construir | Exporta los commits, construye y revisa el contenido de las imágenes | `FALTAN` si se pierde alguna página |
+| 4. Al lado | Arranca la versión nueva en 18380 y 18311, solo en `127.0.0.1` y sin envíos automáticos | |
+| 5. Cambiar | nginx pasa a la versión nueva | `CAMBIAR` |
+| 6. Retirar | Espera a que la anterior acabe peticiones y envíos, y la congela | |
+| 7. Definitiva | Arranca en 8080 y 3011, ya con envíos, y nginx vuelve a esos puertos | `DEFINITIVA` |
+| 8. Comprobar | Todas las direcciones del mapa del sitio, el panel y los recordatorios | |
 
-```bash
-# backend + frontend público (dist embebida):
-sudo docker compose -f /var/www/newvillacarmen/backend/deploy/docker-compose.prod.yml up -d --build backend
+Los pasos 5 a 7 conviene hacerlos seguidos: entre medias no salen recordatorios (se ponen al día al
+terminar). No hay que lanzar campañas ni imágenes con IA hasta el final; con una campaña enviándose,
+no empieza. `REACTIVAR-BOT` aparece si el bot se ha callado por error en algún chat: hay que escribirla.
 
-# backoffice:
-sudo docker compose -f /var/www/newvillacarmen/backend/deploy/docker-compose.prod.yml up -d --build backoffice
+**Por qué dos cambios.** Dos backends con envíos automáticos mandarían WhatsApp repetidos. La
+versión de paso arranca con `BO_DISABLE_BACKGROUND_WORKERS=1`; la definitiva solo arranca cuando la
+anterior está congelada y sin envíos a medias.
 
-# limpieza post-deploy (dangling layers + build cache acotado a 20GB):
-sudo RECLAIM_RUN_ID="reclaim-deploy-$(date +%Y%m%d-%H%M%S)" /usr/local/bin/docker-reclaim.sh --quick
-```
+**Solo backoffice.** El backend no se toca. Mientras el panel de 3011 se cambia, unos segundos, falla
+el diseño de campañas por IA, que el backend pide a ese puerto.
 
-## Secuencia de deploy (orden estricto)
+**Qué se conserva.** Variables, volúmenes, red `host`, límites de memoria y CPU y política de
+reinicio se copian del contenedor en marcha y se comparan después; si algo no es igual, no se
+publica. Cambia una cosa a propósito: 8080 y 3011 pasan a escuchar solo en `127.0.0.1`
+(`NVC_LOOPBACK_ONLY=1`), que es por donde entra nginx.
+
+**Rotar o añadir variables del backend.** Una línea `CLAVE=VALOR` por variable en
+`/var/www/newvillacarmen/.env.backend-overrides` (`chmod 600`, o `NVC_ENV_OVERRIDES=ruta`) y publicar.
+
+**Migraciones.** Se aplican antes de publicar y tienen que servir para las dos versiones, que
+comparten la base durante el cambio. El paso 1 lista las nuevas de `docs/pgnative`.
+
+**Vigilante.** Pide la web y el panel unas 12 veces por segundo de principio a fin. Con más de 3
+fallos no se pasa al paso siguiente. Registro en `~/nvc-publicaciones/SUFIJO/vigilante.log`.
+
+**Volver atrás.** `volver` lleva a la versión anterior desde cualquier punto, también después de
+`cerrar`, mientras no se haya hecho otra publicación. Reservas y datos se conservan; las migraciones
+no se deshacen.
+
+**Qué queda.** Los contenedores de siempre en marcha; parados, `…-azul-SUFIJO` (la versión anterior)
+y `…-verde-SUFIJO`; imágenes `:SUFIJO` y `:pre-SUFIJO`; y `:privileged`, que es siempre la publicada.
+`cerrar` lista los contenedores parados: los de publicaciones anteriores se pueden borrar.
+
+### nginx
+
+Los sitios usan los nombres `nvc_web` y `nvc_panel`, que define
+`/etc/nginx/conf.d/nvc-upstreams.conf`. Publicar solo reescribe ese fichero, tras `nginx -t`; si algo
+falla, repone el que había. En un servidor nuevo se instala junto con los sitios (paso 5 de abajo).
+
+## Primera instalación en un servidor vacío (orden estricto)
+
+Solo para montar el servidor desde cero. Con la web en marcha se usa «Publicar».
 
 1. **PRs mergeados** (backend + backoffice) y `main` actualizado en el host:
    ```bash
@@ -113,22 +151,27 @@ sudo RECLAIM_RUN_ID="reclaim-deploy-$(date +%Y%m%d-%H%M%S)" /usr/local/bin/docke
    ```
    Si la zona DNS no existe en Bunny → crearla y cambiar NS en el registrador
    (paso manual) antes del cert.
-4. **Cert** (tras propagación DNS):
+4. **Certs** (tras propagación DNS). El de la web se valida por HTTP a través de Bunny, en
+   `/.well-known/acme-challenge/` (`root /var/www/certbot`), y vive en
+   `/etc/letsencrypt/live/alqueriavillacarmen.com-origen/`:
    ```bash
    sudo certbot --nginx -d backoffice.alqueriavillacarmen.com
+   sudo certbot certonly --webroot -w /var/www/certbot --cert-name alqueriavillacarmen.com-origen \
+     -d alqueriavillacarmen.com -d www.alqueriavillacarmen.com
    ```
 5. **nginx**: backup del vhost legacy + instalación de los nuevos:
    ```bash
    sudo cp /etc/nginx/sites-enabled/alqueriavillacarmen.conf \
            /etc/nginx/sites-enabled/alqueriavillacarmen.conf.legacy-php.bak
-   sudo cp backend/deploy/nginx/alqueriavillacarmen.conf /etc/nginx/sites-enabled/
-   sudo cp backend/deploy/nginx/backoffice.alqueriavillacarmen.conf /etc/nginx/sites-enabled/
+   sudo cp backend/deploy/nginx/nvc-upstreams.conf /etc/nginx/conf.d/
+   sudo cp backend/deploy/nginx/{alqueriavillacarmen,backoffice.alqueriavillacarmen}.conf /etc/nginx/sites-available/
+   sudo ln -sf /etc/nginx/sites-available/{alqueriavillacarmen,backoffice.alqueriavillacarmen}.conf /etc/nginx/sites-enabled/
    sudo nginx -t && sudo systemctl reload nginx
    ```
 6. **Swap de contenedores** (baja dev, sube prod):
    ```bash
    sudo docker compose -f /var/www/newvillacarmen/docker-compose.dev.yml down
-   sudo docker compose -f /var/www/newvillacarmen/backend/deploy/docker-compose.prod.yml up -d --build
+   sudo docker compose -f /var/www/newvillacarmen/backend/deploy/docker-compose.prod.yml --profile servidor-vacio up -d --build
    ```
 7. **Evolution post-deploy**: actualizar la webhook URL de las instancias a
    `https://backoffice.alqueriavillacarmen.com/bot/webhook/evolution/<secret>`
@@ -136,11 +179,7 @@ sudo RECLAIM_RUN_ID="reclaim-deploy-$(date +%Y%m%d-%H%M%S)" /usr/local/bin/docke
 
 ## Rollback
 
-- Web pública: restaurar `alqueriavillacarmen.conf.legacy-php.bak` y
-  `sudo systemctl reload nginx` (el PHP sigue en disco, intacto).
-- Backoffice: quitar vhost nuevo o repuntar a los contenedores dev.
-- Contenedores: `docker compose -f backend/deploy/docker-compose.prod.yml down`
-  + re-levantar dev compose si hace falta.
+`deploy/release-backend-prod.sh volver` (ver «Publicar»).
 
 ## Clasificador Laya del bot (`laya-heads`, `wa_bot_laya_heads_v1`)
 
@@ -183,19 +222,18 @@ docker exec newvillacarmen-backoffice-prod printenv VAULT_KEY  # debe existir y 
 
 ## Verificación post-deploy
 
-1. `docker compose -f backend/deploy/docker-compose.prod.yml config` OK.
-2. `curl -sSI http://127.0.0.1:8080/ | head -3` → 200 SPA index.
-3. `curl -sSI http://127.0.0.1:3011/login | head -3` → 200 SSR login.
-4. `https://alqueriavillacarmen.com/` → home preact; `/api/menu/vinos` con
+1. `curl -sSI http://127.0.0.1:8080/ | head -3` → 200 SPA index.
+2. `curl -sSI http://127.0.0.1:3011/login | head -3` → 200 SSR login.
+3. `https://alqueriavillacarmen.com/` → home preact; `/api/menu/vinos` con
    `If-None-Match` → 304 (ETag).
-5. Link email viejo:
+4. Link email viejo:
    `curl -sSI 'https://alqueriavillacarmen.com/confirm_reservation.php?id=1&token=x'`
    → respuesta del backend Go (no 404 nginx).
-6. `https://backoffice.alqueriavillacarmen.com/login` → cookie `bo_session`
+5. `https://backoffice.alqueriavillacarmen.com/login` → cookie `bo_session`
    Secure; WS fichaje conecta; subida de imagen OK (50m body).
-7. Webhook Evolution: POST test `/bot/webhook/evolution/<secret>` → 200.
-8. Emails invitación/reset con links `https://backoffice.alqueriavillacarmen.com/...`.
-9. SSR con sesión válida: `/app/comida/menus` renderiza los menús en el HTML
+6. Webhook Evolution: POST test `/bot/webhook/evolution/<secret>` → 200.
+7. Emails invitación/reset con links `https://backoffice.alqueriavillacarmen.com/...`.
+8. SSR con sesión válida: `/app/comida/menus` renderiza los menús en el HTML
    inicial y no contiene `"error":"Unauthorized"`.
 
 ## Riesgos conocidos (aceptados)

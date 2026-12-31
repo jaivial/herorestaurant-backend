@@ -4,6 +4,10 @@
 #   backoffice/.env.prod   (repo: backofficereact, untracked)
 # See deploy/DEPLOY-PROD.md for the full runbook.
 #
+# Releases of backend and backoffice go through deploy/release-*-prod.sh, never
+# through this file: recreating them here stops the site. Both services carry
+# the "servidor-vacio" profile and are only created here on an empty server.
+#
 # NOTE ON PATHS: relative paths resolve against this file's directory
 # (backend/deploy/), so context ../.. is the multi-repo root
 # (/var/www/newvillacarmen) where backend/ + preactvillacarmen/ live side
@@ -13,6 +17,7 @@ name: newvillacarmen-prod
 
 services:
   backend:
+    profiles: [servidor-vacio]
     build:
       context: ../..
       dockerfile: backend/Dockerfile.prod
@@ -69,6 +74,7 @@ services:
       LAYA_HEADS_THREADS: "2"
 
   backoffice:
+    profiles: [servidor-vacio]
     build:
       context: ../../backoffice
       dockerfile: Dockerfile.prod
