@@ -7,26 +7,26 @@ package api
 
 import (
 	"context"
-	"log"
+	"database/sql"
 )
 
-func (s *Server) saveSeoItemRouteAlias(ctx context.Context, restaurantID int, row seoRouteRow) {
+// saveSeoItemRouteAlias stores the old slug of a route whose slug changed, in
+// the same transaction as the change. An alias points at the route, not at a
+// slug, so several changes in a row never build a chain of redirects. The new
+// slug stops being an alias (a route can go back to one of its old slugs).
+func saveSeoItemRouteAlias(ctx context.Context, tx *sql.Tx, restaurantID int, row seoRouteRow) error {
 	if row.previousSlug == "" || row.previousSlug == row.slug {
-		return
+		return nil
 	}
-	if _, err := s.db.ExecContext(ctx, portableSQL(`
-		DELETE FROM seo_item_route_aliases WHERE restaurant_id = ? AND entity_type = ? AND slug = ?
-	`), restaurantID, row.entityType, row.previousSlug); err != nil {
-		log.Printf("[seo_item_slug_repair_v1] alias delete restaurant=%d slug=%s: %v", restaurantID, row.previousSlug, err)
-		return
+	if _, err := tx.ExecContext(ctx, portableSQL(`
+		DELETE FROM seo_item_route_aliases WHERE restaurant_id = ? AND entity_type = ? AND slug IN (?, ?)
+	`), restaurantID, row.entityType, row.previousSlug, row.slug); err != nil {
+		return err
 	}
-	if _, err := s.db.ExecContext(ctx, portableSQL(`
+	_, err := tx.ExecContext(ctx, portableSQL(`
 		INSERT INTO seo_item_route_aliases (restaurant_id, entity_type, slug, route_id) VALUES (?, ?, ?, ?)
-	`), restaurantID, row.entityType, row.previousSlug, row.id); err != nil {
-		log.Printf("[seo_item_slug_repair_v1] alias insert restaurant=%d slug=%s: %v", restaurantID, row.previousSlug, err)
-		return
-	}
-	log.Printf("[seo_item_slug_repair_v1] restaurant=%d %s -> %s", restaurantID, seoItemPath(row.entityType, row.previousSlug), seoItemPath(row.entityType, row.slug))
+	`), restaurantID, row.entityType, row.previousSlug, row.id)
+	return err
 }
 
 type seoRouteAlias struct {
@@ -35,8 +35,8 @@ type seoRouteAlias struct {
 	routeID    int64
 }
 
-func (s *Server) loadSeoItemRouteAliases(ctx context.Context, restaurantID int) ([]seoRouteAlias, error) {
-	rows, err := s.db.QueryContext(ctx, portableSQL(`
+func loadSeoItemRouteAliases(ctx context.Context, q seoRouteQuerier, restaurantID int) ([]seoRouteAlias, error) {
+	rows, err := q.QueryContext(ctx, portableSQL(`
 		SELECT entity_type, slug, route_id FROM seo_item_route_aliases WHERE restaurant_id = ? ORDER BY id ASC
 	`), restaurantID)
 	if err != nil {
