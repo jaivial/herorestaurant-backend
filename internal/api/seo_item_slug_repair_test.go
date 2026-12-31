@@ -2,7 +2,10 @@ package api
 
 import (
 	"context"
+	"database/sql"
+	"database/sql/driver"
 	"errors"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -157,6 +160,10 @@ func TestSeoItemRoutesRepairHalfTypedSlugs(t *testing.T) {
 		{"rioja-20", "Rioja 21", "rioja-20"},
 		{"rioja-20", "Rioja 2019", "rioja-20"},
 		{"plato-12", "Plato 18", "plato-12"},
+		// Nor does the plural.
+		{"croqueta", "Croquetas de jamón", "croqueta"},
+		{"calamar", "Calamares a la romana", "calamar"},
+		{"arroz-con-gamba", "Arroz con gambas", "arroz-con-gamba"},
 	}
 	for _, c := range cases {
 		for _, active := range []bool{true, false} {
@@ -209,6 +216,7 @@ func TestSeoItemRoutesTypingWindow(t *testing.T) {
 		{"paella", "Paella valenciana", "paella-valenciana"},
 		{"flan", "Tarta de queso", "tarta-de-queso"},
 		{"chivas-12", "Chivas 18", "chivas-12"},
+		{"croqueta", "Croquetas de jamón", "croquetas-de-jamon"},
 		{"zambur", seoTestZambur, seoTestZamburSlug},
 	}
 	for _, c := range cases {
@@ -270,6 +278,61 @@ func TestSeoItemRoutesRepairFirstAlgorithmSlugs(t *testing.T) {
 		g.sync([]seoItemSource{seoTestDish(10, c.name)}, nil)
 		if g.rows[0].slug != c.want {
 			t.Fatalf("%s -> %s", c.stored, g.rows[0].slug)
+		}
+	}
+}
+
+// seoRowsDB answers the registry query with one route and any other with none.
+type seoRowsDB struct{ route []driver.Value }
+
+func (d seoRowsDB) Connect(context.Context) (driver.Conn, error) { return d, nil }
+func (d seoRowsDB) Driver() driver.Driver                        { return nil }
+func (d seoRowsDB) Prepare(string) (driver.Stmt, error)          { return nil, driver.ErrSkip }
+func (d seoRowsDB) Begin() (driver.Tx, error)                    { return nil, driver.ErrSkip }
+func (d seoRowsDB) Close() error                                 { return nil }
+func (d seoRowsDB) QueryContext(_ context.Context, query string, _ []driver.NamedValue) (driver.Rows, error) {
+	if strings.Contains(query, "FROM seo_item_routes") {
+		return &seoRowsResult{columns: len(d.route), rows: [][]driver.Value{d.route}}, nil
+	}
+	return &seoRowsResult{columns: 3}, nil
+}
+
+type seoRowsResult struct {
+	columns int
+	rows    [][]driver.Value
+}
+
+func (r *seoRowsResult) Columns() []string { return make([]string, r.columns) }
+func (r *seoRowsResult) Close() error      { return nil }
+func (r *seoRowsResult) Next(dest []driver.Value) error {
+	if len(r.rows) == 0 {
+		return io.EOF
+	}
+	copy(dest, r.rows[0])
+	r.rows = r.rows[1:]
+	return nil
+}
+
+func TestLoadSeoRouteRowsWithoutCreationDate(t *testing.T) {
+	previous := sqlDialect
+	defer SetSQLDialect(previous)
+	for _, dialect := range []sqldb.Dialect{sqldb.MySQL, sqldb.Postgres} {
+		SetSQLDialect(dialect)
+		for _, c := range []struct {
+			seconds driver.Value
+			want    string
+		}{{nil, "paella"}, {int64(60), "paella-valenciana"}} {
+			db := sql.OpenDB(seoRowsDB{route: []driver.Value{int64(1), "dish", int64(10), "paella", int64(0), "", "", int64(1), "", "", "", c.seconds}})
+			rows, err := loadSeoRouteRowsFrom(context.Background(), db, 1)
+			db.Close()
+			if err != nil || len(rows) != 1 {
+				t.Fatalf("dialect=%v seconds=%v rows=%+v err=%v", dialect, c.seconds, rows, err)
+			}
+			g := &seoRegistry{t: t, rows: rows}
+			g.sync([]seoItemSource{seoTestDish(10, "Paella valenciana")}, nil)
+			if g.rows[0].slug != c.want {
+				t.Fatalf("dialect=%v seconds=%v -> %s, want %s", dialect, c.seconds, g.rows[0].slug, c.want)
+			}
 		}
 	}
 }

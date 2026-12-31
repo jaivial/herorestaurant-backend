@@ -581,14 +581,18 @@ func loadSeoRouteRowsFrom(ctx context.Context, q seoRouteQuerier, restaurantID i
 		var row seoRouteRow
 		var active int
 		var slugLocked int
-		var ageSeconds int64
+		var ageSeconds sql.NullInt64
 		if err := rows.Scan(&row.id, &row.entityType, &row.entityID, &row.slug, &slugLocked, &row.seoTitle, &row.seoDescription, &active, &row.updatedAt, &row.snapshot, &row.nameKey, &ageSeconds); err != nil {
 			return nil, err
 		}
 		row.active = active != 0
 		row.slugLocked = slugLocked != 0
 		row.aliases = aliasesByRoute[row.id]
-		row.age = time.Duration(ageSeconds) * time.Second
+		// Without a creation date the route counts as an old one.
+		row.age = seoItemTypingWindow
+		if ageSeconds.Valid {
+			row.age = time.Duration(ageSeconds.Int64) * time.Second
+		}
 		out = append(out, row)
 	}
 	return out, rows.Err()

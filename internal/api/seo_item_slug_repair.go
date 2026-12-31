@@ -90,8 +90,8 @@ func isSeoDigit(b byte) bool { return b >= '0' && b <= '9' }
 // incomplete reports whether the slug of a route was generated from a name that
 // was still being typed. At any time: a placeholder, or the beginning of the
 // name stopped inside a word (zambur) or after a connector (coctel-de). Only in
-// a new route: any other beginning of the name (arroz), or a very short slug
-// that does not match the name (fude).
+// a new route: any other beginning of the name (arroz, or croqueta for
+// "Croquetas"), or a very short slug that does not match the name (fude).
 func (o seoSlugOwners) incomplete(row seoRouteRow, name string) bool {
 	if seoPlaceholderName(name) || settledSeoSlug(row.slug, name) {
 		return false
@@ -116,7 +116,10 @@ func (o seoSlugOwners) incomplete(row seoRouteRow, name string) bool {
 		return recent && len(row.slug) < seoItemMinSlugLen && !strings.HasPrefix(row.slug, target)
 	}
 	if rest[0] != '-' && !(isSeoDigit(rest[0]) && isSeoDigit(typed[len(typed)-1])) {
-		return true
+		// A published singular (croqueta) is a whole word when the name only
+		// turns it into a plural.
+		ending, _, _ := strings.Cut(rest, "-")
+		return recent || (ending != "s" && ending != "es")
 	}
 	// Longer than the target means that the limit cut the name before the point
 	// reached while typing: the slug is as complete as it can be.
