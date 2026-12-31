@@ -115,7 +115,10 @@ func (s *Server) botToolListMenus(ctx context.Context, restaurantID int) (string
 		return botJSON(map[string]any{"error": "error consultando los menús"}), nil
 	}
 	defer rows.Close()
-	scheduled := s.publicSpecialMenuPages(ctx, restaurantID)
+	closed, err := s.closedSpecialMenus(ctx, restaurantID)
+	if err != nil {
+		return botJSON(map[string]any{"error": "error consultando los menús"}), nil
+	}
 
 	menus := []map[string]any{}
 	for rows.Next() {
@@ -129,8 +132,8 @@ func (s *Server) botToolListMenus(ctx context.Context, restaurantID int) (string
 		if err := rows.Scan(&id, &title, &menuType, &price, &subtitleRaw); err != nil {
 			return botJSON(map[string]any{"error": "error leyendo los menús"}), nil
 		}
-		// Coordination id: special_menu_schedule_v1 - only menus in their dates.
-		if page, ok := scheduled[id]; ok && page.State != specialMenuOpen {
+		// Coordination id: special_menu_schedule_v1 - only bookable menus.
+		if closed[id] {
 			continue
 		}
 		price = strings.TrimSpace(price)
@@ -161,7 +164,11 @@ func (s *Server) botToolMenuDetails(ctx context.Context, restaurantID int, input
 	if err := json.Unmarshal(input, &in); err != nil || in.MenuID <= 0 {
 		return botJSON(map[string]any{"error": "menu_id inválido"}), nil
 	}
-	if page, ok := s.publicSpecialMenuPages(ctx, restaurantID)[in.MenuID]; ok && page.State != specialMenuOpen {
+	closed, err := s.closedSpecialMenus(ctx, restaurantID)
+	if err != nil {
+		return botJSON(map[string]any{"error": "error consultando el menú"}), nil
+	}
+	if closed[in.MenuID] {
 		return botJSON(map[string]any{"error": "menú no encontrado"}), nil
 	}
 	payload, err := s.botMenuDetailsPayload(ctx, restaurantID, in.MenuID)

@@ -16,7 +16,7 @@ const specialDateFields = `{date:"YYYY-MM-DD" (obligatorio), is_active:bool, tit
 	`requires_adelanto:bool, adelanto_payment_methods:["card","bizum","transferencia","efectivo"] o ["stripe"] (stripe va solo), ` +
 	`adelanto_unified:bool, adelanto_unified_amount:€/persona|null (si adelanto_unified=true manda sobre los de menú y sección), ` +
 	`menus:[{menu_id:id de un menú activo del catálogo (admin_get_group_menus_v2) | custom_title+custom_image_url (menú personalizado; los dos obligatorios, nunca junto a menu_id), ` +
-	`adelanto_amount:€/persona, price:€ (opcional, sustituye al del catálogo), position:int, completo:bool (marca el menú COMPLETO), ` +
+	`adelanto_amount:€/persona, price:€ (opcional, sustituye al del catálogo), position:int, completo:bool (marca el menú COMPLETO; si es un menú especial, además cierra sus reservas nuevas), ` +
 	`sections:[{section_id (o id), adelanto_amount:€/persona|null, online_enabled:bool}] (solo menús especiales: adelanto y venta online POR SECCIÓN)}]}`
 
 // specialBookingBlock is the `special` block of the booking bodies.

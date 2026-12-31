@@ -95,17 +95,19 @@ func (s *Server) botLoadSpecialDatePolicy(ctx context.Context, restaurantID int,
 		free := max(0, limit-total)
 		p.FreeSeats, p.IsFull = &free, free == 0
 	}
+	closed, _ := s.closedSpecialMenus(ctx, restaurantID)
 	if rows, err := s.db.QueryContext(ctx, nativeSQL(`
-		SELECT COALESCE(NULLIF(sdm.custom_title,''), m.menu_title, '')
+		SELECT COALESCE(sdm.menu_id, 0), COALESCE(NULLIF(sdm.custom_title,''), m.menu_title, '')
 		FROM special_date_menus sdm LEFT JOIN menus m ON m.id = sdm.menu_id AND m.restaurant_id = sdm.restaurant_id
 		WHERE sdm.restaurant_id = ? AND sdm.special_date_id = ? ORDER BY sdm.position, sdm.id`, `
-		SELECT COALESCE(CASE WHEN rtrim(sdm.custom_title, ' ') COLLATE "C" = '' THEN NULL ELSE sdm.custom_title END, m.menu_title, '')
+		SELECT COALESCE(sdm.menu_id, 0), COALESCE(CASE WHEN rtrim(sdm.custom_title, ' ') COLLATE "C" = '' THEN NULL ELSE sdm.custom_title END, m.menu_title, '')
 		FROM special_date_menus sdm LEFT JOIN menus m ON m.id = sdm.menu_id AND m.restaurant_id = sdm.restaurant_id
 		WHERE sdm.restaurant_id = ? AND sdm.special_date_id = ? ORDER BY sdm.position, sdm.id`), restaurantID, p.ID); err == nil {
 		defer rows.Close()
 		for rows.Next() {
+			var menuID int64
 			var t string
-			if rows.Scan(&t) == nil && strings.TrimSpace(t) != "" {
+			if rows.Scan(&menuID, &t) == nil && !closed[menuID] && strings.TrimSpace(t) != "" {
 				p.MenuTitles = append(p.MenuTitles, strings.TrimSpace(t))
 			}
 		}
@@ -318,7 +320,7 @@ func botSpecialDateFullText(p *botSpecialDatePolicy, party int, lang string) str
 }
 
 // botSpecialDateClosedText is the customer notice for a special date whose
-// menus are outside their dates (special_menu_schedule_v1).
+// menus are all COMPLETO or outside their dates (special_menu_schedule_v1).
 func botSpecialDateClosedText(p *botSpecialDatePolicy, lang string) string {
 	if lang == "en" || lang == "other" {
 		day := p.Date

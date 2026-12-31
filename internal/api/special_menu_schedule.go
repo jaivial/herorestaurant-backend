@@ -315,7 +315,7 @@ func specialMenuSummary(text string) string {
 
 // --- bookings ----------------------------------------------------------------
 
-const specialMenuClosedMessage = "Este menú especial no admite reservas en estas fechas"
+const specialMenuClosedMessage = "Este menú especial está completo o fuera de sus fechas y no admite reservas"
 
 type specialMenuScheduleCtxKey struct{}
 
@@ -337,7 +337,8 @@ func bookingEditContext(ctx context.Context, current map[string]any, in boNormal
 	return ctx
 }
 
-// closedSpecialMenus lists the scheduled menus that cannot be booked today.
+// closedSpecialMenus lists the special menus that cannot be booked today:
+// outside their dates, or marked COMPLETO by hand (special_menu_completo_v1).
 func (s *Server) closedSpecialMenus(ctx context.Context, restaurantID int) (map[int64]bool, error) {
 	if ctx.Value(specialMenuScheduleCtxKey{}) != nil {
 		return nil, nil
@@ -352,10 +353,25 @@ func (s *Server) closedSpecialMenus(ctx context.Context, restaurantID int) (map[
 			closed[id] = true
 		}
 	}
-	return closed, nil
+	rows, err := s.db.QueryContext(ctx, portableSQL(`
+		SELECT id FROM menus
+		WHERE restaurant_id = ? AND COALESCE(menu_type, 1) = 6 AND completo <> 0
+	`), restaurantID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var id int64
+		if err := rows.Scan(&id); err != nil {
+			return nil, err
+		}
+		closed[id] = true
+	}
+	return closed, rows.Err()
 }
 
-// requireBookableSpecialMenu refuses a menu outside its dates.
+// requireBookableSpecialMenu refuses a menu that is COMPLETO or outside its dates.
 func (s *Server) requireBookableSpecialMenu(ctx context.Context, restaurantID int, menuID int64) error {
 	closed, err := s.closedSpecialMenus(ctx, restaurantID)
 	if err != nil {
@@ -368,8 +384,8 @@ func (s *Server) requireBookableSpecialMenu(ctx context.Context, restaurantID in
 	return nil
 }
 
-// specialDateMenusClosed reports a special day whose menus are all outside
-// their dates: it cannot be booked as an ordinary day either.
+// specialDateMenusClosed reports a special day whose menus are all closed
+// (closedSpecialMenus): it cannot be booked as an ordinary day either.
 func specialDateMenusClosed(menus []specialDateMenuRecord) bool {
 	for _, menu := range menus {
 		if !menu.Closed {
