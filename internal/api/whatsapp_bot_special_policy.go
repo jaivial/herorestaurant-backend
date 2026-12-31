@@ -188,7 +188,13 @@ func (s *Server) botSpecialPolicyOperation(ctx context.Context, restaurantID int
 
 	if name == "create_booking" || (name == "modify_booking" && strings.TrimSpace(in.Date) != "") {
 		if dateISO, err := parseBotDate(in.Date); err == nil {
-			if p := s.botLoadSpecialDatePolicy(ctx, restaurantID, dateISO); p != nil {
+			// Changing the sender's own booking of that same day is not a new
+			// request: the block below hands it to the team.
+			ownDate := ""
+			if name == "modify_booking" {
+				ownDate, _, _, _ = s.botOwnedBookingFlags(ctx, restaurantID, in.BookingID, msg.Sender)
+			}
+			if p := s.botLoadSpecialDatePolicy(ctx, restaurantID, dateISO); p != nil && ownDate != dateISO {
 				// Coordination id: special_date_whatsapp_only_v1 - booked by the
 				// team over WhatsApp: the request goes to the management group.
 				if p.WhatsAppOnly && !p.BookingsClosed && p.botFits(in.People) {
