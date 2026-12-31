@@ -1200,6 +1200,32 @@ Body (JSON, any subset):
 Response:
 - `{ success: true }`
 
+### `PUT /api/admin/group-menus-v2/{id}/special-schedule` (`special_menu_schedule_v1`)
+Fechas en que un menú especial y su página están activos. La ruta no cambia nunca: la misma página se reutiliza cada año.
+
+Body (JSON): `{menu_from, menu_until, page_from, page_until, menu_off, page_off, alt_title, alt_title_english, alt_text, alt_text_english, alt_image_url}`. Fechas `YYYY-MM-DD` o `""` (extremo abierto), días de Europe/Madrid con ambos extremos incluidos. Sin ninguna fecha el menú se comporta como siempre.
+
+Cada fecha tiene un único resultado, en este orden:
+
+| Situación | Resultado | HTTP de la página | Reserva |
+|---|---|---|---|
+| Fuera de las fechas de la página, o menú/página apagados con su interruptor | `page_off`: `redirect` (por defecto), `alternative` o `gone` | 302 a `/menusdegrupos`, 200 o 410 | No |
+| Página activa, menú sin empezar y `menu_off: full` | `alternative` si hay título y texto alternativos; si no, `redirect` | 200 o 302 | No |
+| Página activa, menú fuera de sus fechas (resto de casos) | `menu_off`: `full` (por defecto, ribbon COMPLETO), `alternative`, `redirect` o `gone` | 200, 200, 302 o 410 | No |
+| Página y menú en fechas | `open` | 200 | Como siempre |
+
+400 `{success:false, message}` si un rango está invertido, si la página no cubre todas las fechas del menú, si falta título o texto para el contenido alternativo o si el menú no es especial.
+
+Response: `{success, special_schedule: {config, today, timeline: [{from, state}]}}`. `GET /api/admin/group-menus-v2/{id}` devuelve el mismo `special_schedule`.
+
+- Imagen del contenido alternativo: `POST /api/admin/group-menus-v2/special-schedule-image` (multipart `image`) → `{success, url}`.
+- `GET /api/menus/{id}` y `/api/menus/by-slug/{slug}`: `page_state` (`open|full|alternative`) solo en menús con fechas; 404 con la página cerrada. En `alternative` el título y el SEO son los alternativos y se añaden `alternative_text(_english)`.
+- `GET /api/menus/sidebar` lista las páginas visibles; `/api/menus`, `/api/menus/home` y `/api/reservations/group-menus` solo los menús que se ofrecen.
+- En estado `full` por fechas, `special_date` y `special_cta` son `null`: la fecha enlazada puede ser ya la del año siguiente.
+- `GET /api/reservations/special-dates` y `/special-date`: `bookings_closed` cuando todos los menús del día están fuera de fechas. `POST /api/bookings/front` y `/checkout` responden entonces 409 `SPECIAL_MENU_CLOSED`. El backoffice y el bot tampoco crean reservas nuevas con ese menú; las que ya lo tienen se pueden seguir editando.
+- `/menuNochevieja(.php)`, `/menuNavidad(.php)` y `/menusanvalentin(.php)`: 301 a la página del menú mientras es visible, 302 a `/menusdegrupos` el resto del tiempo.
+- El backend decide el estado en cada petición (caché de 60 s que no cruza la medianoche de Madrid): HTML, sitemap, Markdown, enlaces y datos estructurados cambian en su fecha sin desplegar.
+
 ### `PATCH /api/admin/group-menus-v2/{id}/menu-type`
 Changes only the menu type from list/editor quick action.
 

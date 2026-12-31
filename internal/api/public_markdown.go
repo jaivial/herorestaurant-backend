@@ -196,7 +196,11 @@ func markdownText(value string) string {
 func renderEditorialRiceMarkdown(menus []publicMenuItem, lang string) []byte {
 	// Reuse the exact shared-dish HTML renderer so both representations expose
 	// the same active dishes, prices, supplements, descriptions and menu links.
-	body := string(renderEditorialRiceMenus(menus, lang))
+	return []byte(activeRiceMarkdownStart + "\n" + publicHTMLToMarkdown(string(renderEditorialRiceMenus(menus, lang))) + "\n" + activeRiceMarkdownEnd)
+}
+
+// publicHTMLToMarkdown converts a server-rendered fragment to Markdown.
+func publicHTMLToMarkdown(body string) string {
 	body = markdownHeading.ReplaceAllStringFunc(body, func(tag string) string {
 		parts := markdownHeading.FindStringSubmatch(tag)
 		return "\n\n" + strings.Repeat("#", int(parts[1][0]-'0')) + " " + markdownText(parts[2]) + "\n\n"
@@ -223,7 +227,7 @@ func renderEditorialRiceMarkdown(menus []publicMenuItem, lang string) []byte {
 			output = append(output, line)
 		}
 	}
-	return []byte(activeRiceMarkdownStart + "\n" + strings.Join(output, "\n") + "\n" + activeRiceMarkdownEnd)
+	return strings.Join(output, "\n")
 }
 
 func (h *publicMarkdownHandler) serveSitemap(w http.ResponseWriter, r *http.Request) {

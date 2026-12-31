@@ -156,6 +156,15 @@ func (h *seoLiveIndex) serveItemPath(w http.ResponseWriter, r *http.Request) {
 	}
 	if target, ok := snapshot.redirects[bare]; ok {
 		prefix := strings.TrimSuffix(path, bare)
+		// Coordination id: seo_item_slug_repair_v1 - the pages are prerendered,
+		// so a slug changed after the build has no HTML yet. Until the next
+		// build the image decides: it still has the old page, or its own 301
+		// to it for an older alias. A 301 to a 404 is never sent.
+		if seoLiveItemPath(target) != "" && !h.hasPage(prefix+target) {
+			log.Printf("[seo_live_index_v1] 301 on hold until the next build %s -> %s", path, prefix+target)
+			h.next.ServeHTTP(w, r)
+			return
+		}
 		log.Printf("[seo_live_index_v1] 301 %s -> %s", path, prefix+target)
 		seoRedirect(w, r, prefix+target)
 		return
@@ -316,6 +325,17 @@ func isISODate(value string) bool {
 // dropSitemapURLs removes every <url> block whose <loc> path starts with one of
 // the prefixes. The blocks are rewritten whole so no empty <url> is left.
 func dropSitemapURLs(body []byte, prefixes []string) []byte {
+	return dropSitemapURLsWhere(body, func(path string) bool {
+		for _, prefix := range prefixes {
+			if strings.HasPrefix(path, prefix) {
+				return true
+			}
+		}
+		return false
+	})
+}
+
+func dropSitemapURLsWhere(body []byte, drop func(path string) bool) []byte {
 	parts := strings.Split(string(body), "<url>")
 	out := make([]string, 0, len(parts))
 	out = append(out, parts[0])
@@ -325,15 +345,7 @@ func dropSitemapURLs(body []byte, prefixes []string) []byte {
 			out = append(out, "<url>"+part)
 			continue
 		}
-		path := sitemapBlockPath(part[:end])
-		dropped := false
-		for _, prefix := range prefixes {
-			if strings.HasPrefix(path, prefix) {
-				dropped = true
-				break
-			}
-		}
-		if dropped {
+		if drop(sitemapBlockPath(part[:end])) {
 			out = append(out, part[end+len("</url>"):])
 			continue
 		}

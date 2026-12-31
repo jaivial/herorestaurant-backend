@@ -527,7 +527,7 @@ func (s *Server) handleBOBookingPatch(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	next, err := s.boNormalizeAndValidateBookingInput(r.Context(), a.ActiveRestaurantID, input)
+	next, err := s.boNormalizeAndValidateBookingInput(bookingEditContext(r.Context(), current, input), a.ActiveRestaurantID, input)
 	if err != nil {
 		httpx.WriteJSON(w, http.StatusOK, map[string]any{
 			"success": false,
@@ -1081,6 +1081,9 @@ func (s *Server) boFetchActiveGroupMenuTitleAndPrincipales(ctx context.Context, 
 		LIMIT 1
 	`), restaurantID, menuID).Scan(&t, &principales)
 	if err != nil {
+		return "", "", err
+	}
+	if err := s.requireBookableSpecialMenu(ctx, restaurantID, int64(menuID)); err != nil {
 		return "", "", err
 	}
 	return t, principales.String, nil

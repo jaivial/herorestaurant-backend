@@ -13,6 +13,7 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -50,6 +51,7 @@ type Server struct {
 	// codes). Read from the sync timer goroutine, so it is an atomic pointer.
 	// Coordination id: seo_live_index_v1
 	seoLiveIndex atomic.Pointer[seoLiveIndex]
+	specialPages specialPagesCache // special_menu_schedule_v1
 	// fichajeMu serializes check-then-write clock operations. The active-entry
 	// invariant must hold even when two kiosk requests arrive concurrently.
 	fichajeMu sync.Mutex
@@ -741,6 +743,9 @@ func (s *Server) Routes() http.Handler {
 		r.With(s.requireBOSession, menusGate).Patch("/group-menus-v2/{id}/visibility", s.handleBOGroupMenusV2PatchSpecialMenuVisibility)
 		// Coordination id: special_menu_cta_v1
 		r.With(s.requireBOSession, menusGate).Put("/group-menus-v2/{id}/special-cta", s.handleBOGroupMenusV2PutSpecialMenuCta)
+		// Coordination id: special_menu_schedule_v1
+		r.With(s.requireBOSession, menusGate).Put("/group-menus-v2/{id}/special-schedule", s.handleBOGroupMenusV2PutSpecialSchedule)
+		r.With(s.requireBOSession, menusGate).Post("/group-menus-v2/special-schedule-image", s.handleBOSpecialDateMenuImageUpload)
 		// Coordination id: special_menu_principales_v1
 		r.With(s.requireBOSession, menusGate).Put("/group-menus-v2/{id}/special-principales", s.handleBOSpecialMenuPrincipalesToggle)
 		r.With(s.requireBOSession, menusGate).Post("/group-menus-v2/{id}/special-sections/{sectionId}/principales", s.handleBOSpecialSectionPrincipalAdd)
@@ -1913,11 +1918,15 @@ func parseAlergenos(raw sql.NullString) []string {
 }
 
 type seoRoutesManifest struct {
-	Redirects      map[string]string `json:"redirects"`
-	GonePaths      []string          `json:"gonePaths"`
-	MenuPaths      map[string]string `json:"menuPaths"`
-	GroupMenuPaths map[string]string `json:"groupMenuPaths"`
-	AppPaths       []string          `json:"appPaths"`
+	Redirects map[string]string `json:"redirects"`
+	// TemporaryRedirects lists the sources of Redirects that answer 302: an old
+	// celebration route while its menu is not published.
+	// Coordination id: special_menu_schedule_v1
+	TemporaryRedirects []string          `json:"temporaryRedirects"`
+	GonePaths          []string          `json:"gonePaths"`
+	MenuPaths          map[string]string `json:"menuPaths"`
+	GroupMenuPaths     map[string]string `json:"groupMenuPaths"`
+	AppPaths           []string          `json:"appPaths"`
 }
 
 func readSEORoutesManifest(fsys fs.FS) *seoRoutesManifest {
@@ -1930,6 +1939,20 @@ func readSEORoutesManifest(fsys fs.FS) *seoRoutesManifest {
 		return nil
 	}
 	return &manifest
+}
+
+// redirect answers a manifest redirect with its own status. bare is the source
+// path without the language prefix.
+func (m *seoRoutesManifest) redirect(w http.ResponseWriter, r *http.Request, bare, target string) {
+	if m == nil || !slices.Contains(m.TemporaryRedirects, bare) {
+		seoRedirect(w, r, target)
+		return
+	}
+	if r.URL.RawQuery != "" {
+		target += "?" + r.URL.RawQuery
+	}
+	w.Header().Set("Cache-Control", "no-cache")
+	http.Redirect(w, r, target, http.StatusFound)
 }
 
 func canonicalPublicHost(manifest *seoRoutesManifest) func(http.Handler) http.Handler {
@@ -1984,7 +2007,7 @@ func canonicalPublicHost(manifest *seoRoutesManifest) func(http.Handler) http.Ha
 					target = menuTarget
 				}
 			}
-			seoRedirect(w, r, "https://www.alqueriavillacarmen.com"+target)
+			manifest.redirect(w, r, strings.TrimPrefix(r.URL.Path, "/en"), "https://www.alqueriavillacarmen.com"+target)
 			return
 		})
 	}
@@ -2120,7 +2143,9 @@ func (s *Server) publicSPAHandler() http.Handler {
 		// instead of from the image.
 		live := newSeoLiveIndex(s.cfg.StaticDir, withGift, s.seoLiveSnapshot, s.loadEditorialRiceMenus, s.giftSEOStateFor)
 		s.seoLiveIndex.Store(live)
-		s.spaHandler = trailingSlashRedirect(readSEORoutesManifest(os.DirFS(s.cfg.StaticDir)), live)
+		// Coordination id: special_menu_schedule_v1 - outermost, so the result
+		// of the day wins over everything baked in the image.
+		s.spaHandler = trailingSlashRedirect(readSEORoutesManifest(os.DirFS(s.cfg.StaticDir)), s.specialMenuPagesHandler(s.cfg.StaticDir, live))
 	})
 	return s.spaHandler
 }
@@ -2178,7 +2203,7 @@ func SPAHandler(staticDir string) http.Handler {
 				redirectPath = strings.TrimPrefix(redirectPath, "/en")
 			}
 			if target, ok := manifest.Redirects[redirectPath]; ok {
-				seoRedirect(w, r, seoLocaleRedirectTarget(localePrefix, target))
+				manifest.redirect(w, r, redirectPath, seoLocaleRedirectTarget(localePrefix, target))
 				return
 			}
 			if gonePaths[r.URL.Path] {
@@ -2197,7 +2222,7 @@ func SPAHandler(staticDir string) http.Handler {
 		}
 		// Coordination id: seo_404_cleanup_v1 - internal page templates are
 		// never public pages (empty head, no canonical).
-		if path == "gift-shell.html" || path == "gone.html" {
+		if path == "gift-shell.html" || path == "gone.html" || strings.HasPrefix(path, "special-menu-shell.") {
 			serveSPAStatus(w, r, fsys, "404.html", http.StatusNotFound)
 			return
 		}
