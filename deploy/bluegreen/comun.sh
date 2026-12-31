@@ -55,7 +55,7 @@ confirmar() { # texto PALABRA
 # --- estado de cada publicación --------------------------------------------------
 # ETAPA: vacía (nada cambiado) → levantando → preparado → verde → verde-solo → cambiando-final → final → cerrado.
 # Tras volver atrás queda en «vuelta».
-CAMPOS=(BE WEB BO ETAPA COPIA IMG_PREVIA_BE IMG_PREVIA_BO T_CAMBIO T_PRIMERO COMPROBADO)
+CAMPOS=(BE WEB BO ANTERIOR ETAPA COPIA IMG_PREVIA_BE IMG_PREVIA_BO T_CAMBIO T_PRIMERO COMPROBADO)
 abrir_estado() { # sufijo
   unset "${CAMPOS[@]}"
   SUFIJO=$1
@@ -154,7 +154,7 @@ descongelar() { [ "$(estado_de "$1")" != paused ] || dk unpause "$1" >/dev/null;
 matar() { # Con «kill» un contenedor congelado no vuelve a ejecutar nada
   case $(estado_de "$1") in
     paused) dk kill "$1" >/dev/null ;;
-    running) dk stop "$1" >/dev/null ;;
+    running | restarting) dk stop "$1" >/dev/null ;;
   esac
   ! en_marcha "$1" || parar "$1 no se ha parado"
 }
@@ -216,6 +216,8 @@ avisar_recordatorios() {
 # Mensajes que un proceso ha empezado y no ha cerrado. Los del bot dependen de quién los tenga:
 #   DE_ANTES     los que llegaron antes del cambio de nginx, es decir, a la versión que se retira
 #   AL_ARRANCAR  los que un backend con envíos automáticos volvería a contestar al arrancar
+# El bot tarda como mucho 3 minutos por turno: uno de hace más de 10 no lo tiene nadie, y esperarlo
+# dejaría la publicación parada. Lo contesta el siguiente backend con envíos al arrancar.
 DE_ANTES() { echo "created_at <= '$T_CAMBIO+00'"; }
 AL_ARRANCAR() { echo "created_at < now() - interval '$((15 - ARRANQUE_MAX - 1)) seconds'"; }
 a_medias() { # DE_ANTES | AL_ARRANCAR
@@ -223,7 +225,7 @@ a_medias() { # DE_ANTES | AL_ARRANCAR
   local regalos=''
   [ "$1" = DE_ANTES ] || regalos="AND o.paid_at > now() - interval '3 minutes'"
   sql "SELECT (SELECT count(*) FROM message_deliveries WHERE status='pending' AND locked_at > now() - interval '5 minutes')
-    + (SELECT count(*) FROM bot_inbound_queue WHERE state IN ('pending','running') AND created_at > now() - interval '6 hours' AND $("$1"))
+    + (SELECT count(*) FROM bot_inbound_queue WHERE state IN ('pending','running') AND created_at > now() - interval '10 minutes' AND $("$1"))
     + (SELECT count(*) FROM gift_card_deliveries d JOIN gift_card_orders o ON o.id=d.order_id WHERE d.status IN ('pending','retrying') AND d.next_attempt_at <= now() $regalos)
     + (SELECT count(*) FROM campaigns WHERE status='sending')
     + (SELECT count(*) FROM booking_reminder_deliveries WHERE status='pending' AND created_at > now() - interval '5 minutes')"
@@ -240,7 +242,7 @@ esperar_sin_trabajo() { # DE_ANTES|AL_ARRANCAR segundos
 # La versión que se retira ya no recibe mensajes: espera a que conteste los que tenía.
 esperar_bot() { # segundos
   local fin=$((SECONDS + $1))
-  until [ "$(sql "SELECT count(*) FROM bot_inbound_queue WHERE state IN ('pending','running') AND created_at > now() - interval '6 hours' AND $(DE_ANTES)")" = 0 ]; do
+  until [ "$(sql "SELECT count(*) FROM bot_inbound_queue WHERE state IN ('pending','running') AND created_at > now() - interval '10 minutes' AND $(DE_ANTES)")" = 0 ]; do
     [ "$SECONDS" -lt "$fin" ] || return 1
     sleep 1
   done
@@ -257,9 +259,12 @@ drenar() { # puerto nombre segundos
   done
   decir "$2: quedan $n conexiones tras $3 s. Son pantallas del panel o chats abiertos: se reconectan solos."
 }
-# Congela y mira la base: si el corte ha caído en mitad de un envío, lo suelta y lo repite.
+# Congela y mira la base: si el corte ha caído en mitad de un envío, lo suelta y lo repite. Se puede
+# repetir si se cortó con el contenedor ya congelado o parado.
 congelar_limpio() { # contenedor
   local i
+  descongelar "$1"
+  [ "$(estado_de "$1")" != exited ] || { decir "$1 ya estaba parado"; return 0; }
   for ((i = 0; i < 30; i++)); do
     esperar_sin_trabajo DE_ANTES 300 || break
     congelar "$1"
@@ -274,6 +279,7 @@ congelar_limpio() { # contenedor
 # mitad de un mensaje.
 quitar_definitiva() {
   existe "$N_AZUL" || return 0
+  descongelar "$N"
   ! esperar_puerto "$PUERTO_BE" /healthz 0 || congelar_limpio "$N"
   descartar "$N"
 }
@@ -329,6 +335,11 @@ nginx_responde() {
     done
   done
 }
+# Comprueba a qué versión van los clientes. Si se cortó a mitad de un cambio, el fichero puede estar
+# escrito y nginx seguir con el anterior: se recarga antes de parar nada.
+nginx_en() { # «puerto_web puerto_panel»
+  [ "$(puertos_actuales)" = "$1" ] && probar_nginx && recargar_nginx && nginx_responde
+}
 # Cambia de versión. Si algo no responde, vuelve solo a la que había.
 conmutar() { # puerto_web puerto_panel
   esperar_puerto "$1" /healthz 5 && esperar_puerto "$2" /login 5 || { decir "la versión de destino no responde: no se toca nginx"; return 1; }
@@ -336,6 +347,8 @@ conmutar() { # puerto_web puerto_panel
   sed -E "s/^(upstream nvc_web .*127\.0\.0\.1:)[0-9]+/\1$1/; s/^(upstream nvc_panel .*127\.0\.0\.1:)[0-9]+/\1$2/" "$AQUI/../nginx/nvc-upstreams.conf" >"$SEC/upstreams.conf"
   if poner_fichero "$SEC/upstreams.conf" "$UPSTREAMS" && probar_nginx && recargar_nginx && nginx_responde; then
     decir "nginx envía la web al puerto $1 y el panel al $2"
+    # Hasta la recarga, los mensajes del bot aún llegaban a la versión que se retira.
+    guardar T_CAMBIO "$(hora_base)"
     return 0
   fi
   poner_fichero "$ESTADO/upstreams-previo.conf" "$UPSTREAMS"

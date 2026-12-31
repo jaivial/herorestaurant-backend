@@ -18,7 +18,7 @@ Internet → nginx :443 backoffice.alqueriavillacarmen.com (cert Let's Encrypt)
                  · SSR vike + proxy interno /api/admin → BACKEND_ORIGIN (:8080)
                  · WS fichaje (/api/admin/fichaje/ws)
 
-backend Go → MySQL host 127.0.0.1:3306 (DB newvillacarmen)
+backend Go → PostgreSQL (contenedor newvillacarmen-pg-prod, DB newvillacarmen_business)
            → Evolution API self-hosted (https://eai.jaimedigitalstudio.com,
              credenciales por instancia en DB + EVOLUTION_WEBHOOK_SECRET)
 
@@ -73,7 +73,8 @@ deploy/release-backend-prod.sh volver    # vuelta atrás, también sin cortes
 - `--sufijo=NOMBRE` cambia el nombre de los contenedores y etiquetas de esa publicación (por
   defecto, la fecha y la hora).
 - `cerrar`, `volver` y `estado` valen para cualquiera de las tres: actúan sobre la última.
-- **Si se para a mitad, la web no se corta: se repite la misma orden y sigue donde estaba.**
+- **Si se para a mitad, la web no se corta: se repite la misma orden y sigue donde estaba.** Si el
+  mensaje dice «Ejecute «volver»», se ejecuta `volver`, que también se puede repetir.
 
 | Paso | Qué hace | Palabra que pide |
 |---|---|---|
@@ -100,20 +101,36 @@ el diseño de campañas por IA, que el backend pide a ese puerto.
 **Qué se conserva.** Variables, volúmenes, red `host`, límites de memoria y CPU y política de
 reinicio se copian del contenedor en marcha y se comparan después; si algo no es igual, no se
 publica. Cambia una cosa a propósito: 8080 y 3011 pasan a escuchar solo en `127.0.0.1`
-(`NVC_LOOPBACK_ONLY=1`), que es por donde entra nginx.
+(`NVC_LOOPBACK_ONLY=1`), que es por donde entra nginx. El paso 1 mira 10 segundos quién entra por otra
+dirección; algo que llame de tarde en tarde no se ve ahí.
 
 **Rotar o añadir variables del backend.** Una línea `CLAVE=VALOR` por variable en
 `/var/www/newvillacarmen/.env.backend-overrides` (`chmod 600`, o `NVC_ENV_OVERRIDES=ruta`) y publicar.
 
-**Migraciones.** Se aplican antes de publicar y tienen que servir para las dos versiones, que
-comparten la base durante el cambio. El paso 1 lista las nuevas de `docs/pgnative`.
+**Migraciones.** La herramienta **no las aplica ni comprueba que estén aplicadas**: el paso 1 solo
+lista las nuevas de `docs/pgnative` e `internal/db/migrations` (estas son de MySQL; hay que aplicar
+su equivalente en PostgreSQL) y pide `MIGRADO`. Se aplican a mano antes de publicar.
+
+- Las dos versiones comparten la base durante el cambio, y `volver` deja la versión anterior con el
+  esquema nuevo. Por eso solo valen cambios que la versión anterior soporte: tablas nuevas, o columnas
+  nuevas que admitan `NULL` o tengan valor por defecto.
+- Borrar o renombrar columnas o tablas, cambiar tipos o añadir restricciones se hace en dos
+  publicaciones: primero deja de usarlo el código y, con esa versión ya cerrada, se cambia la base.
+- Con una migración que la versión anterior no soporte, `volver` no sirve. Restaurar la copia del paso
+  2 pierde las reservas hechas desde entonces: no es una vuelta atrás normal.
 
 **Vigilante.** Pide la web y el panel unas 12 veces por segundo de principio a fin. Con más de 3
 fallos no se pasa al paso siguiente. Registro en `~/nvc-publicaciones/SUFIJO/vigilante.log`.
 
 **Volver atrás.** `volver` lleva a la versión anterior desde cualquier punto, también después de
-`cerrar`, mientras no se haya hecho otra publicación. Reservas y datos se conservan; las migraciones
-no se deshacen.
+`cerrar`, mientras otra publicación no haya cambiado los clientes. Reservas y datos se conservan; las
+migraciones no se deshacen.
+
+**Primera vez tras el 31 de diciembre de 2026.** Aquella se hizo con scripts de un solo uso. Tiene que
+estar cerrada (`./6-cerrar.sh`); si no, el paso 1 para porque hay dos versiones en marcha. Pedirá
+`MIGRADO`, porque esas imágenes no llevan apuntado su commit. Desde la primera publicación con esta
+herramienta no se usan aquellos scripts, tampoco su `F-volver.sh`: moverían contenedores que ya no son
+los suyos.
 
 **Qué queda.** Los contenedores de siempre en marcha; parados, `…-azul-SUFIJO` (la versión anterior)
 y `…-verde-SUFIJO`; imágenes `:SUFIJO` y `:pre-SUFIJO`; y `:privileged`, que es siempre la publicada.

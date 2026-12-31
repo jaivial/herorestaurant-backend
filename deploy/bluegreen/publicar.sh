@@ -27,7 +27,7 @@ coincide() { # pedido guardado
 
 # Deja abierta la publicación a medias, si la hay, o una nueva con los commits fijados.
 elegir_publicacion() { # backend backoffice web sufijo
-  local previa be='' bo='' web='' sufijo=${4:-$(date +%y%m%d%H%M)}
+  local previa anterior be='' bo='' web='' sufijo=${4:-$(date +%y%m%d%H%M)}
   previa=$(cat "$BASE/ultima" 2>/dev/null || true)
   if [ -n "$previa" ]; then
     abrir_estado "$previa"
@@ -55,7 +55,11 @@ elegir_publicacion() { # backend backoffice web sufijo
     return 0
   fi
   [ ! -e "$BASE/$sufijo" ] || parar "ya hay una publicación $sufijo: use otro --sufijo"
+  # La última que cambió algo: es la que deshace «volver» si esta no llega a cambiar nada.
+  anterior=$previa
+  [ -n "${ETAPA:-}" ] || anterior=${ANTERIOR:-}
   abrir_estado "$sufijo"
+  guardar ANTERIOR "$anterior"
   guardar BE "$be"
   guardar WEB "$web"
   guardar BO "$bo"
@@ -106,11 +110,11 @@ revisar_migraciones() {
   local antes nuevas
   read -r antes _ <<<"$(commit_de "$IMG_PREVIA_BE")"
   git -C "$ROOT/backend" fetch --quiet origin
-  if [ -z "$antes" ] || ! nuevas=$(git -C "$ROOT/backend" diff --name-only --diff-filter=A "$antes" "$BE" -- 'docs/pgnative/*.pg.sql' 2>/dev/null); then
-    confirmar "No consta el commit que está en marcha. Si hay migraciones nuevas en docs/pgnative, tienen que estar aplicadas ya." MIGRADO
+  if [ -z "$antes" ] || ! nuevas=$(git -C "$ROOT/backend" diff --name-only --diff-filter=d "$antes" "$BE" -- 'docs/pgnative/*.pg.sql' 'internal/db/migrations/*.sql' 2>/dev/null); then
+    confirmar "No consta el commit que está en marcha. Si hay migraciones nuevas en docs/pgnative o internal/db/migrations, tienen que estar aplicadas ya en PostgreSQL." MIGRADO
   elif [ -n "$nuevas" ]; then
-    sed 's/^/   migración nueva: /' <<<"$nuevas"
-    confirmar "Tienen que estar aplicadas ya, y servir también para la versión que está en marcha." MIGRADO
+    sed 's/^/   migración nueva o cambiada: /' <<<"$nuevas"
+    confirmar "Tienen que estar aplicadas ya en PostgreSQL, y servir también para la versión que está en marcha." MIGRADO
   else
     decir "sin migraciones nuevas desde ${antes:0:12}"
   fi
@@ -119,7 +123,7 @@ revisar_migraciones() {
 revisar_clientes() {
   local puertos=("$PUERTO_BE" "$PUERTO_BO") p
   for _ in $(seq 40); do
-    for p in "${puertos[@]}"; do ss -tnH state established "( sport = :$p )" | awk '{print $3}' | sed -E 's/^\[::ffff:([0-9.]+)\]/\1/' | grep -vE '^(127\.|\[::1\])' || true; done
+    for p in "${puertos[@]}"; do ss -tnH state established "( sport = :$p )" | awk '{sub(/:[0-9]+$/, "", $4); print $3, "desde", $4}' | sed -E 's/\[::ffff:([0-9.]+)\]/\1/g' | grep -vE '^(127\.|\[::1\])' || true; done
     sleep 0.25
   done | sort | uniq -c >"$SEC/clientes"
   [ ! -s "$SEC/clientes" ] || {
@@ -233,7 +237,8 @@ cambiar() {
 }
 retirar_anterior() {
   titulo "6. Retirar la versión anterior"
-  [ "$(puertos_actuales)" = "$(puertos_verdes)" ] || parar "nginx no apunta a la versión nueva. Ejecute «volver»"
+  nginx_en "$(puertos_verdes)" || parar "nginx no apunta a la versión nueva. Ejecute «volver»"
+  guardar T_CAMBIO "$(hora_base)"
   ! con_be || revisar_mapa "$VERDE_BE" || parar "faltan páginas en la versión nueva. Ejecute «volver»"
   exigir_vigilante
   drenar "$PUERTO_BO" "panel anterior" "$ESPERA_PANEL_VIEJO"
@@ -244,27 +249,33 @@ retirar_anterior() {
     sleep "$MARGEN_TAREAS"
     congelar_limpio "$N"
     avisar_recordatorios
-    revisar_pausas "$T_CAMBIO"
+    revisar_pausas "$T_PRIMERO"
   fi
   guardar ETAPA verde-solo
 }
 
 deshacer_definitiva() { # texto
+  if [ "$ETAPA" = cambiando-final ]; then
+    nginx_en "$(puertos_verdes)" || parar "$1. Ejecute «volver»"
+    guardar T_CAMBIO "$(hora_base)"
+  fi
+  guardar ETAPA verde-solo
   ! con_be || quitar_definitiva
   if con_bo; then ! existe "$P_AZUL" || descartar "$P"; else matar "$P"; fi
-  guardar ETAPA verde-solo
   parar "$1. La web sigue en la versión nueva de paso. Repita la misma orden o ejecute «volver»"
 }
 dejar_definitiva() {
   local t0
   titulo "7. La versión definitiva, en los puertos de siempre"
-  [ "$(puertos_actuales)" = "$(puertos_verdes)" ] || parar "nginx no apunta a la versión nueva. Ejecute «volver»"
+  nginx_en "$(puertos_verdes)" || parar "nginx no apunta a la versión nueva. Ejecute «volver»"
   exigir_vigilante
   exigir_sin_campanas
   decir "Los clientes están en la versión nueva. Es el momento de mirar la web y el panel."
   decir "Lo anterior queda guardado, parado, como …-azul-$SUFIJO."
   confirmar "Va a arrancar la versión definitiva y a pasar a ella." DEFINITIVA
   if con_be; then
+    # Un «volver» cortado, o un reinicio del servidor, deja la anterior en marcha y enviando.
+    existe "$N_AZUL" || ! en_marcha "$N" || congelar_limpio "$N"
     apartar "$N" "$N_AZUL"
     quitar_definitiva
     puerto_libre "$PUERTO_BE"
@@ -297,6 +308,9 @@ dejar_definitiva() {
 comprobar_final() {
   titulo "8. Comprobar"
   nginx_responde || parar "la web no responde bien. Ejecute «volver»"
+  ! con_be || imagen_lista "$(imagen_de "$N")" "$BE $WEB" || parar "el backend en marcha no es el commit pedido. Ejecute «volver»"
+  ! con_bo || imagen_lista "$(imagen_de "$P")" "$BO " || parar "el panel en marcha no es el commit pedido. Ejecute «volver»"
+  decir "en marcha, los commits pedidos"
   ! con_be || revisar_mapa "$PUERTO_BE" || parar "faltan páginas. Ejecute «volver»"
   drenar "$VERDE_BO" "panel de paso" "$ESPERA_PANEL_VIEJO"
   if con_be; then
@@ -350,8 +364,7 @@ cerrar() {
   titulo "Cerrar la publicación $SUFIJO"
   [ "${ETAPA:-}" = final ] || parar "no hay nada que cerrar (etapa: ${ETAPA:-ninguna})"
   abrir_sudo
-  [ "$(puertos_actuales)" = "$PUERTO_BE $PUERTO_BO" ] || parar "nginx no apunta a los puertos de siempre"
-  nginx_responde || parar "la web no responde bien"
+  nginx_en "$PUERTO_BE $PUERTO_BO" || parar "nginx no apunta a los puertos de siempre, o la web no responde bien"
   ! con_be || esperar_bot 60 || parar "el bot aún contesta mensajes en la versión de paso. Repita dentro de un minuto"
   confirmar "Va a parar la versión de paso. La web no se corta." CERRAR
   matar "$PV"
@@ -371,10 +384,10 @@ volver() {
     '' | vuelta) parar "no se ha cambiado nada: no hay a qué volver" ;;
     levantando | preparado)
       abrir_sudo
-      [ "$(puertos_actuales)" = "$PUERTO_BE $PUERTO_BO" ] || parar "nginx ya apunta a la versión nueva: hay que mirarlo a mano"
+      nginx_en "$PUERTO_BE $PUERTO_BO" || parar "nginx no apunta a los puertos de siempre, o la web no responde bien: hay que mirarlo a mano"
       confirmar "Los clientes no han usado la versión nueva. Va a borrar sus contenedores." VOLVER
       quitar_verde
-      guardar ETAPA vuelta
+      guardar ETAPA ''
       titulo "Hecho"
       return 0
       ;;
@@ -428,11 +441,11 @@ volver() {
     esperar_bot 180 || parar "el bot aún contesta mensajes en la versión de paso. La web ya está en la anterior. Repita «volver»"
   fi
   quitar_verde
-  guardar ETAPA vuelta
   # La anterior ya enviaba recordatorios mientras los clientes seguían en la de paso.
   ! con_be || revisar_pausas "$T_PRIMERO"
   ! con_be || revisar_mapa "$PUERTO_BE" || decir "AVISO: revise el mapa del sitio"
   nginx_responde || parar "la web no responde bien"
+  guardar ETAPA vuelta
   titulo "Vuelta atrás terminada"
 }
 
@@ -450,16 +463,21 @@ estado() {
     *) uso; [ -z "$orden" ] || [ "$orden" = --help ] || exit 2; exit 0 ;;
   esac
   mkdir -p "$BASE"
-  if [ "$orden" != publicar ]; then
-    [ -s "$BASE/ultima" ] || parar "no hay ninguna publicación"
-    abrir_estado "$(cat "$BASE/ultima")"
-  fi
   if [ "$orden" != estado ]; then
     [ "$(id -u)" -ne 0 ] || parar "no lo ejecute con sudo: lo pide él mismo cuando lo necesita"
     [ -n "${TMUX:-}" ] || parar "hay que ejecutarlo dentro de tmux: si se corta la conexión, sigue"
     for x in docker jq curl python3 git tar flock pgrep comm ss setsid; do command -v "$x" >/dev/null || parar "falta el programa $x"; done
     exec 9>"$BASE/cerrojo"
     flock -n 9 || parar "ya hay otra publicación en marcha"
+  fi
+  if [ "$orden" != publicar ]; then
+    [ -s "$BASE/ultima" ] || parar "no hay ninguna publicación"
+    abrir_estado "$(cat "$BASE/ultima")"
+    if [ "$orden" = volver ] && [ -z "${ETAPA:-}" ] && [ -n "${ANTERIOR:-}" ]; then
+      decir "la publicación $SUFIJO no llegó a cambiar nada: se vuelve atrás la de antes"
+      abrir_estado "$ANTERIOR"
+      echo "$SUFIJO" >"$BASE/ultima"
+    fi
   fi
   "$orden" "$@"
   exit
