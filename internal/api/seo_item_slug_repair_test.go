@@ -1,6 +1,7 @@
 package api
 
 import (
+	"context"
 	"errors"
 	"net/http"
 	"net/http/httptest"
@@ -9,6 +10,12 @@ import (
 	"reflect"
 	"strings"
 	"testing"
+	"time"
+
+	"github.com/go-sql-driver/mysql"
+	"github.com/jackc/pgx/v5/pgconn"
+
+	"preactvillacarmen/internal/sqldb"
 )
 
 // seoRegistry applies the planned changes like the database does, so a test
@@ -99,8 +106,9 @@ func seoTestDish(id int64, name string) seoItemSource {
 	return seoItemSource{entityType: seoItemTypeDish, entityID: id, name: name}
 }
 
+// seoTestRoute is a route published long ago.
 func seoTestRoute(id, dishID int64, slug string, active bool) seoRouteRow {
-	return seoRouteRow{id: id, entityType: seoItemTypeDish, entityID: dishID, slug: slug, active: active}
+	return seoRouteRow{id: id, entityType: seoItemTypeDish, entityID: dishID, slug: slug, active: active, age: 48 * time.Hour}
 }
 
 const (
@@ -133,12 +141,22 @@ func TestSeoItemRoutesRepairHalfTypedSlugs(t *testing.T) {
 	cases := []struct{ stored, name, want string }{
 		{"coctel-de", seoTestCoctel, seoTestCoctelSlug},
 		{"zambur", seoTestZambur, seoTestZamburSlug},
-		{"zambur-2", seoTestZambur, seoTestZamburSlug},
+		{"flautas-de-ajo", "Flautas de ajoarriero con miel", "flautas-de-ajoarriero-con-miel"},
+		{"tortitas-co", "Tortitas con sirope de dulce de leche y nata", "tortitas-con-sirope-de-dulce-de-leche-y-nata"},
+		{"macedonia-de-frutas-naturales-con", "Macedonia de frutas naturales con yogur", "macedonia-de-frutas-naturales-con-yogur"},
 		{"plato", seoTestCoctel, seoTestCoctelSlug},
-		{"plato-2", seoTestCoctel, seoTestCoctelSlug},
 		{"arroz-del-senyoret", "Paella de marisco", "arroz-del-senyoret"}, // renamed
 		{"arroz-del-senyoret", "Arroz", "arroz-del-senyoret"},             // being deleted
 		{"pan", "P", "pan"},
+		// A finished URL survives a longer or different name.
+		{"paella", "Paella valenciana", "paella"},
+		{"flan", "Tarta de queso", "flan"},
+		{"cono", "Cono crujiente de pollo", "cono"},
+		{"calamar", "Calamar de playa", "calamar"},
+		{"chivas-12", "Chivas 18", "chivas-12"},
+		{"rioja-20", "Rioja 21", "rioja-20"},
+		{"rioja-20", "Rioja 2019", "rioja-20"},
+		{"plato-12", "Plato 18", "plato-12"},
 	}
 	for _, c := range cases {
 		for _, active := range []bool{true, false} {
@@ -182,6 +200,104 @@ func TestSeoItemRoutesFollowTheNameWhileTyping(t *testing.T) {
 	}
 	if got := g.redirects(); !reflect.DeepEqual(got, want) {
 		t.Fatalf("redirects=%v", got)
+	}
+}
+
+// A new route follows the name for 24 hours; after that its URL is published.
+func TestSeoItemRoutesTypingWindow(t *testing.T) {
+	cases := []struct{ stored, name, want string }{
+		{"paella", "Paella valenciana", "paella-valenciana"},
+		{"flan", "Tarta de queso", "tarta-de-queso"},
+		{"chivas-12", "Chivas 18", "chivas-12"},
+		{"zambur", seoTestZambur, seoTestZamburSlug},
+	}
+	for _, c := range cases {
+		for _, active := range []bool{true, false} {
+			for _, age := range []time.Duration{24*time.Hour - time.Second, 24 * time.Hour} {
+				want := c.want
+				if age == 24*time.Hour && c.stored != "zambur" {
+					want = c.stored
+				}
+				row := seoTestRoute(1, 10, c.stored, active)
+				row.age = age
+				g := &seoRegistry{t: t, rows: []seoRouteRow{row}}
+				live, off := []seoItemSource{seoTestDish(10, c.name)}, []seoItemSource(nil)
+				if !active {
+					live, off = nil, live
+				}
+				g.sync(live, off)
+				if g.rows[0].slug != want {
+					t.Fatalf("%s age=%v active=%v -> %s, want %s", c.stored, age, active, g.rows[0].slug, want)
+				}
+			}
+		}
+	}
+}
+
+// The number is a collision suffix only when another route has the plain slug
+// and the name does not go on with a number.
+func TestSeoSlugNumberOfACollision(t *testing.T) {
+	cases := []struct{ other, stored, name, want string }{
+		{"zambur", "zambur-2", seoTestZambur, seoTestZamburSlug},
+		{"plato", "plato-2", seoTestCoctel, seoTestCoctelSlug},
+		{"pan", "zambur-2", seoTestZambur, "zambur-2"},
+		{"chivas", "chivas-12", "Chivas 18", "chivas-12"},
+	}
+	for _, c := range cases {
+		other := seoTestRoute(1, 10, c.other, true)
+		other.slugLocked = true
+		g := &seoRegistry{t: t, rows: []seoRouteRow{other, seoTestRoute(2, 11, c.stored, true)}}
+		live := []seoItemSource{seoTestDish(10, "Otro plato"), seoTestDish(11, c.name)}
+		g.sync(live, nil)
+		if g.rows[1].slug != c.want {
+			t.Fatalf("%s -> %s, want %s", c.stored, g.rows[1].slug, c.want)
+		}
+		if writes := g.sync(live, nil); writes != 0 {
+			t.Fatalf("%s: second sync wrote %d rows", c.stored, writes)
+		}
+	}
+}
+
+// The first algorithm split the accented words; a whole slug over the current
+// limit is a correct URL.
+func TestSeoItemRoutesRepairFirstAlgorithmSlugs(t *testing.T) {
+	long := strings.TrimSpace(strings.Repeat("arroz meloso ", 6))
+	for _, c := range []struct{ stored, name, want string }{
+		{"c-ctel-de-pulpo", "Cóctel de pulpo", "coctel-de-pulpo"},
+		{seoItemWords(long), long, seoItemWords(long)},
+	} {
+		g := &seoRegistry{t: t, rows: []seoRouteRow{seoTestRoute(1, 10, c.stored, true)}}
+		g.sync([]seoItemSource{seoTestDish(10, c.name)}, nil)
+		if g.rows[0].slug != c.want {
+			t.Fatalf("%s -> %s", c.stored, g.rows[0].slug)
+		}
+	}
+}
+
+func TestRetrySeoWrite(t *testing.T) {
+	deadlock := &mysql.MySQLError{Number: 1213}
+	for _, c := range []struct {
+		name  string
+		err   error
+		fails int
+		calls int
+		ok    bool
+	}{
+		{"mysql deadlock", deadlock, 2, 3, true},
+		{"pg deadlock", &pgconn.PgError{Code: "40P01"}, 1, 2, true},
+		{"always", deadlock, 100, seoWriteAttempts, false},
+		{"another error", errSeoSlugInUse, 100, 1, false},
+	} {
+		calls := 0
+		err := retrySeoWrite(context.Background(), sqldb.IsDeadlock, func() error {
+			if calls++; calls <= c.fails {
+				return c.err
+			}
+			return nil
+		})
+		if calls != c.calls || (err == nil) != c.ok {
+			t.Fatalf("%s: calls=%d err=%v", c.name, calls, err)
+		}
 	}
 }
 
@@ -348,4 +464,46 @@ func TestSeoLiveIndexHoldsTheRedirectUntilThePageExists(t *testing.T) {
 	expect("/en/platos/zambur", http.StatusOK, "")
 	addPage("en/platos/zamburinas")
 	expect("/en/platos/zambur", http.StatusMovedPermanently, "/en/platos/zamburinas")
+}
+
+// An alias older than the build has no HTML: its 301 is in the image. After a
+// second change it keeps going to the page of the image, not to a 404.
+func TestSeoLiveIndexImageDecidesForAnOlderAlias(t *testing.T) {
+	dir := t.TempDir()
+	write := func(path, body string) {
+		t.Helper()
+		if err := os.MkdirAll(filepath.Dir(filepath.Join(dir, path)), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(dir, path), []byte(body), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	write("404.html", "404")
+	write("seo-routes.json", `{"redirects":{"/platos/a":"/platos/b"}}`)
+	write("platos/b/index.html", "b")
+	write("en/platos/b/index.html", "b")
+	snapshot := &seoLiveSnapshot{redirects: map[string]string{"/platos/a": "/platos/c", "/platos/b": "/platos/c"}}
+	expect := func(path string, status int, location string) {
+		t.Helper()
+		handler := newSeoLiveIndex(dir, SPAHandler(dir), func(*http.Request) (*seoLiveSnapshot, error) { return snapshot, nil }, nil, nil)
+		rec := httptest.NewRecorder()
+		handler.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, path, nil))
+		if rec.Code != status || rec.Header().Get("Location") != location {
+			t.Fatalf("%s = %d %q", path, rec.Code, rec.Header().Get("Location"))
+		}
+	}
+	for _, lang := range []string{"", "/en"} {
+		expect(lang+"/platos/a", http.StatusMovedPermanently, lang+"/platos/b")
+		expect(lang+"/platos/b", http.StatusOK, "")
+	}
+	// The next build has the new page and both URLs go straight to it.
+	write("seo-routes.json", `{"redirects":{"/platos/a":"/platos/c","/platos/b":"/platos/c"}}`)
+	write("platos/c/index.html", "c")
+	write("en/platos/c/index.html", "c")
+	for _, lang := range []string{"", "/en"} {
+		expect(lang+"/platos/a", http.StatusMovedPermanently, lang+"/platos/c")
+		expect(lang+"/platos/b", http.StatusMovedPermanently, lang+"/platos/c")
+		expect(lang+"/platos/c", http.StatusOK, "")
+	}
 }
