@@ -316,6 +316,17 @@ func isISODate(value string) bool {
 // dropSitemapURLs removes every <url> block whose <loc> path starts with one of
 // the prefixes. The blocks are rewritten whole so no empty <url> is left.
 func dropSitemapURLs(body []byte, prefixes []string) []byte {
+	return dropSitemapURLsWhere(body, func(path string) bool {
+		for _, prefix := range prefixes {
+			if strings.HasPrefix(path, prefix) {
+				return true
+			}
+		}
+		return false
+	})
+}
+
+func dropSitemapURLsWhere(body []byte, drop func(path string) bool) []byte {
 	parts := strings.Split(string(body), "<url>")
 	out := make([]string, 0, len(parts))
 	out = append(out, parts[0])
@@ -325,15 +336,7 @@ func dropSitemapURLs(body []byte, prefixes []string) []byte {
 			out = append(out, "<url>"+part)
 			continue
 		}
-		path := sitemapBlockPath(part[:end])
-		dropped := false
-		for _, prefix := range prefixes {
-			if strings.HasPrefix(path, prefix) {
-				dropped = true
-				break
-			}
-		}
-		if dropped {
+		if drop(sitemapBlockPath(part[:end])) {
 			out = append(out, part[end+len("</url>"):])
 			continue
 		}

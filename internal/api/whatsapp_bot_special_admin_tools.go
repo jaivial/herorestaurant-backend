@@ -547,7 +547,7 @@ func (s *Server) botSpecialBuildNextOv(ctx context.Context, rid int, id int64, r
 			in.PartySize = ov.Party
 		}
 	}
-	next, err := s.boNormalizeAndValidateBookingInput(ctx, rid, in)
+	next, err := s.boNormalizeAndValidateBookingInput(bookingEditContext(ctx, current, in), rid, in)
 	if err != nil {
 		return next, nil, err
 	}

@@ -489,6 +489,9 @@ func (s *Server) botToolGetSpecialDateMenu(ctx context.Context, restaurantID int
 	}
 	out := make([]map[string]any, 0, len(menus))
 	for _, m := range menus {
+		if m.Closed { // special_menu_schedule_v1
+			continue
+		}
 		entry := map[string]any{
 			"special_date_menu_id": m.ID,
 			"label":                firstNonEmpty(strings.TrimSpace(m.CustomTitle.String), strings.TrimSpace(m.MenuTitle)),

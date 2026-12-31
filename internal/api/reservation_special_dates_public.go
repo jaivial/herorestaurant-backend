@@ -104,6 +104,7 @@ func (s *Server) handlePublicSpecialDatesList(w http.ResponseWriter, r *http.Req
 	}
 	defer rows.Close()
 
+	closedDates := s.closedSpecialDates(r.Context(), restaurantID)
 	out := make([]map[string]any, 0, 8)
 	for rows.Next() {
 		var date string
@@ -137,6 +138,9 @@ func (s *Server) handlePublicSpecialDatesList(w http.ResponseWriter, r *http.Req
 			"ask_adults":         askAdults != 0,
 			"ask_high_chairs":    askHighChairs != 0,
 			"ask_baby_strollers": askBabyStrollers != 0,
+		}
+		if closedDates[date] { // special_menu_schedule_v1
+			row["bookings_closed"] = true
 		}
 		if maxPerTable.Valid {
 			row["max_per_table"] = maxPerTable.Int64
@@ -356,9 +360,17 @@ func (s *Server) loadPublicSpecialDateMenus(ctx context.Context, restaurantID in
 	// Coordination id: special_date_section_menus_v1 - a special-type menu is
 	// booked per section: expose the sections with price, adelanto and the
 	// principales guests pick from.
+	// Coordination id: special_menu_schedule_v1 - nor is a menu outside its dates.
+	closed, err := s.closedSpecialMenus(ctx, restaurantID)
+	if err != nil {
+		return nil, err
+	}
 	bookable := out[:0]
 	for _, row := range out {
 		menuID, ok := row["menu_id"].(int64)
+		if closed[menuID] {
+			continue
+		}
 		if !ok || !s.specialDateMenuIsSpecialType(ctx, restaurantID, menuID) {
 			bookable = append(bookable, row)
 			continue

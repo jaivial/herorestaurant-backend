@@ -34,6 +34,7 @@ func (s *Server) scheduleSeoItemSync(restaurantID int) {
 		if live := s.seoLiveIndex.Load(); live != nil {
 			live.invalidate()
 		}
+		s.specialPages.invalidate() // special_menu_schedule_v1
 	}
 	timer := time.AfterFunc(seoItemSyncDelay, run)
 	if previous, loaded := seoItemSyncTimers.Swap(restaurantID, timer); loaded {

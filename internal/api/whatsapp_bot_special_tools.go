@@ -42,6 +42,9 @@ func (s *Server) botToolGetSpecialDateInfo(ctx context.Context, restaurantID int
 	}
 	menuPayload := make([]map[string]any, 0, len(menus))
 	for _, m := range menus {
+		if m.Closed { // special_menu_schedule_v1
+			continue
+		}
 		entry := map[string]any{
 			"special_date_menu_id": m.ID,
 			"position":             m.Position,
