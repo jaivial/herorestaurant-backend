@@ -533,48 +533,6 @@ func (s *Server) publicMenuMediaURL(ctx context.Context, restaurantID int, raw s
 	return s.bunnyPullURL(ctx, restaurantID, value)
 }
 
-// loadPublicSliderImages returns the slider mode and the image URLs a public
-// menu should show, filtered by mode: default→is_default=1, custom→is_default=0,
-// both→all, hidden→none. Falls back gracefully if the schema is missing.
-func (s *Server) loadPublicSliderImages(ctx context.Context, restaurantID int, menuID int64) (string, []string) {
-	mode := "default"
-	if err := s.db.QueryRowContext(ctx,
-		nativeSQL(`SELECT COALESCE(slider_mode, 'default') FROM menus WHERE id = ? AND restaurant_id = ?`, `SELECT COALESCE(CAST(slider_mode AS text), 'default') FROM menus WHERE id = ? AND restaurant_id = ?`),
-		menuID, restaurantID).Scan(&mode); err != nil {
-		mode = "default"
-	}
-	if mode == "hidden" {
-		return mode, []string{}
-	}
-
-	query := `SELECT image_path FROM menu_slider_images WHERE restaurant_id = ? AND menu_id = ?`
-	switch mode {
-	case "default":
-		query += ` AND is_default = 1`
-	case "custom":
-		query += ` AND is_default = 0`
-	}
-	query += ` ORDER BY position ASC, id ASC`
-
-	rows, err := s.db.QueryContext(ctx, portableSQL(query), restaurantID, menuID)
-	if err != nil {
-		return mode, []string{}
-	}
-	defer rows.Close()
-
-	images := make([]string, 0, 8)
-	for rows.Next() {
-		var path string
-		if err := rows.Scan(&path); err != nil {
-			continue
-		}
-		if url := s.publicMenuMediaURL(ctx, restaurantID, path); url != "" {
-			images = append(images, url)
-		}
-	}
-	return mode, images
-}
-
 // loadPublicSpecialMenuSections returns the image sections for a special menu
 // in display order. The title is optional, so empty strings are kept as-is
 // (the public template decides whether to render them).
@@ -709,23 +667,28 @@ func buildFallbackPublicSections(menu publicMenuItem) []publicMenuSection {
 // served on a given weekday.
 // Coordination id: menu_weekday_availability_v1 (DB -> public API -> client SDK).
 func (s *Server) loadPublicMenuWeekdays(ctx context.Context, restaurantID int, menuIDs []int64) map[int64]map[string]bool {
+	out, _ := queryPublicMenuWeekdays(ctx, s.db, restaurantID, menuIDs)
+	return out
+}
+
+func queryPublicMenuWeekdays(ctx context.Context, q publicMenuReader, restaurantID int, menuIDs []int64) (map[int64]map[string]bool, error) {
 	out := make(map[int64]map[string]bool, len(menuIDs))
 	if len(menuIDs) == 0 {
-		return out
+		return out, nil
 	}
 	args := make([]any, 0, 1+len(menuIDs))
 	args = append(args, restaurantID)
 	for _, id := range menuIDs {
 		args = append(args, id)
 	}
-	q := fmt.Sprintf(`
+	query := fmt.Sprintf(`
 		SELECT menu_id, weekday, available
 		FROM menu_weekday_availability
 		WHERE restaurant_id = ? AND menu_id IN (%s)
 	`, placeholderList(len(menuIDs)))
-	rows, err := s.db.QueryContext(ctx, portableSQL(q), args...)
+	rows, err := q.QueryContext(ctx, portableSQL(query), args...)
 	if err != nil {
-		return out
+		return nil, fmt.Errorf("fetch menu weekdays: %w", err)
 	}
 	defer rows.Close()
 	for rows.Next() {
@@ -735,7 +698,7 @@ func (s *Server) loadPublicMenuWeekdays(ctx context.Context, restaurantID int, m
 			availableIn int
 		)
 		if err := rows.Scan(&menuID, &weekday, &availableIn); err != nil {
-			continue
+			return nil, fmt.Errorf("read menu weekdays: %w", err)
 		}
 		key := normalizeBOMenuWeekday(weekday)
 		if key == "" {
@@ -750,7 +713,7 @@ func (s *Server) loadPublicMenuWeekdays(ctx context.Context, restaurantID int, m
 		}
 		m[key] = availableIn != 0
 	}
-	return out
+	return out, rows.Err()
 }
 
 func (s *Server) handlePublicMenus(w http.ResponseWriter, r *http.Request) {
@@ -783,6 +746,7 @@ func (s *Server) handlePublicMenus(w http.ResponseWriter, r *http.Request) {
 		  AND active = 1
 		  AND is_draft = 0
 		  AND COALESCE(menu_type, 1) IN (1,2,3,4,6)
+		  AND (COALESCE(menu_type, 1) NOT IN (2,4) OR COALESCE(menu_public_active, 1) = 1)
 		ORDER BY
 		  CASE COALESCE(menu_type, 1)
 		    WHEN 1 THEN 1
@@ -1343,7 +1307,8 @@ func (s *Server) handlePublicMenuByID(w http.ResponseWriter, r *http.Request, re
 	// For non-special menus, return full menu data (reuse existing logic)
 	// This would be the same as the full response in handlePublicMenus
 	logCheckpoint(r, "public_menu_by_id_response_sent", "menu_id", menuIDParam, "menu_type", strconv.Itoa(MenuTypeFromAny(menuType)))
-	s.handleFullPublicMenuByID(w, r, int64(restaurantID), menuID)
+	code := MenuTypeFromAny(menuType)
+	s.handleFullPublicMenuByID(w, r, restaurantID, menuID, code == MenuTypeClosedGroup || code == MenuTypeALaCarteGroup)
 }
 
 // loadPublicSpecialMenu builds the minimal public payload of a special menu.
@@ -1392,9 +1357,16 @@ func (s *Server) loadPublicSpecialMenu(ctx context.Context, restaurantID int, me
 	}, nil
 }
 
-func (s *Server) handleFullPublicMenuByID(w http.ResponseWriter, r *http.Request, restaurantID int64, menuID int64) {
-	item, err := s.loadFullPublicMenu(r.Context(), int(restaurantID), menuID, false)
-	if errors.Is(err, sql.ErrNoRows) {
+func (s *Server) handleFullPublicMenuByID(w http.ResponseWriter, r *http.Request, restaurantID int, menuID int64, group bool) {
+	ctx := r.Context()
+	var menus []publicMenuItem
+	var err error
+	if group {
+		menus, err = s.loadPublicGroupMenus(ctx, restaurantID, menuID)
+	} else {
+		menus, err = s.loadPublicMenuDetails(ctx, s.db, restaurantID, menuID, false)
+	}
+	if errors.Is(err, sql.ErrNoRows) || (err == nil && len(menus) == 0) {
 		httpx.WriteJSON(w, http.StatusNotFound, map[string]any{"success": false, "message": "Menu not found"})
 		return
 	}
@@ -1402,11 +1374,16 @@ func (s *Server) handleFullPublicMenuByID(w http.ResponseWriter, r *http.Request
 		httpx.WriteJSON(w, http.StatusInternalServerError, map[string]any{"success": false, "message": "Error fetching menu"})
 		return
 	}
-	httpx.WriteJSON(w, http.StatusOK, map[string]any{"success": true, "menu": item})
+	httpx.WriteJSON(w, http.StatusOK, map[string]any{"success": true, "menu": menus[0]})
 }
 
-func (s *Server) loadFullPublicMenu(ctx context.Context, restaurantID int, menuID int64, groupOnly bool) (publicMenuItem, error) {
+type publicMenuReader interface {
+	QueryContext(context.Context, string, ...any) (*sql.Rows, error)
+}
+
+func scanPublicMenu(scanner interface{ Scan(...any) error }) (publicMenuItem, int, error) {
 	var (
+		menuID                  int64
 		menuTitle               string
 		priceRaw                sql.NullString
 		activeInt               int
@@ -1430,27 +1407,14 @@ func (s *Server) loadFullPublicMenu(ctx context.Context, restaurantID int, menuI
 		legacySourceTable       sql.NullString
 		createdAtRaw            sql.NullString
 		modifiedAtRaw           sql.NullString
-		// Coordination id: special_menu_visibility_v1
-		webPlacementRaw     sql.NullString
-		menuPublicActiveInt int
-		completoInt         int
+		webPlacementRaw         sql.NullString
+		menuPublicActiveInt     int
+		completoInt             int
+		editorVersion           int
+		sliderMode              string
+		seo                     publicMenuSEO
 	)
-
-	where := activePublicMenuWhere()
-	args := []any{menuID, restaurantID}
-	if groupOnly {
-		where = publicGroupMenuWhere
-		args = append(args, MenuTypeClosedGroup, MenuTypeALaCarteGroup)
-	}
-	err := s.db.QueryRowContext(ctx, portableSQL(`
-		SELECT id, menu_title, price, active, menu_type, menu_subtitle,
-		       show_dish_images, show_section_tabs, show_menu_preview_image, menu_preview_image_path, entrantes, principales, postre, beverage, comments, important_info,
-		       min_party_size, main_dishes_limit, main_dishes_limit_number, included_coffee,
-		       special_menu_image_url, legacy_source_table, created_at, modified_at,
-		       COALESCE(web_placement, 'inside_menus'), COALESCE(menu_public_active, 1),
-		       COALESCE(completo, 0)
-		FROM menus
-		WHERE id = ? AND `+where), args...).Scan(
+	err := scanner.Scan(menuSEOScanTargets(&seo,
 		&menuID,
 		&menuTitle,
 		&priceRaw,
@@ -1478,16 +1442,14 @@ func (s *Server) loadFullPublicMenu(ctx context.Context, restaurantID int, menuI
 		&webPlacementRaw,
 		&menuPublicActiveInt,
 		&completoInt,
-	)
+		&editorVersion,
+		&sliderMode,
+	)...)
 	if err != nil {
-		return publicMenuItem{}, err
+		return publicMenuItem{}, 0, err
 	}
 
 	menuType := MenuTypeFromAny(menuTypeRaw)
-	if !IsPublicMenuTypeCode(menuType) {
-		return publicMenuItem{}, sql.ErrNoRows
-	}
-
 	beverage := map[string]any{
 		"type":             "no_incluida",
 		"price_per_person": nil,
@@ -1520,7 +1482,7 @@ func (s *Server) loadFullPublicMenu(ctx context.Context, restaurantID int, menuI
 	}
 
 	item := publicMenuItem{
-		publicMenuSEO: s.loadPublicMenuSEO(ctx, restaurantID, menuID),
+		publicMenuSEO: seo,
 		ID:            menuID,
 		Slug:          buildPublicMenuSlug(menuTitle, menuID),
 		MenuTitle:     menuTitle,
@@ -1542,7 +1504,7 @@ func (s *Server) loadFullPublicMenu(ctx context.Context, restaurantID int, menuI
 		Settings: publicMenuSettings{
 			IncludedCoffee:       includedCoffeeInt != 0,
 			Beverage:             beverage,
-			BeverageOptions:      s.menuBeverageOptionsPayload(ctx, restaurantID, menuID),
+			BeverageOptions:      []map[string]any{},
 			Comments:             anySliceToStringList(decodeJSONOrFallback(commentsRaw.String, []any{})),
 			ImportantInfo:        anySliceToStringList(decodeJSONOrFallback(importantInfoRaw.String, []any{})),
 			MinPartySize:         minPartySize,
@@ -1551,40 +1513,82 @@ func (s *Server) loadFullPublicMenu(ctx context.Context, restaurantID int, menuI
 		},
 		Sections:             []publicMenuSection{},
 		ShowMenuPreviewImage: showMenuPreviewImageInt != 0,
-		MenuPreviewImageURL:  s.publicMenuMediaURL(ctx, restaurantID, menuPreviewPathRaw.String),
-		SpecialMenuImageURL:  s.publicMenuMediaURL(ctx, restaurantID, specialImageURLRaw.String),
-		// Coordination id: special_menu_sections_v1 + special_menu_visibility_v1
-		SpecialMenuSections: s.loadPublicSpecialMenuSections(ctx, restaurantID, menuID),
-		SpecialDate:         s.loadMenuSpecialDate(ctx, restaurantID, menuID),
-		SpecialCta:          s.loadPublicSpecialMenuCta(ctx, restaurantID, menuID),
-		WebPlacement:        normalizedWebPlacement(webPlacementRaw.String),
-		MenuPublicActive:    menuPublicActiveInt != 0,
-		Completo:            completoInt != 0,
-		LegacySourceTable:   strings.ToUpper(strings.TrimSpace(legacySourceTable.String)),
-		CreatedAt:           createdAtRaw.String,
-		ModifiedAt:          modifiedAtRaw.String,
+		MenuPreviewImageURL:  menuPreviewPathRaw.String,
+		SpecialMenuImageURL:  specialImageURLRaw.String,
+		SpecialMenuSections:  []publicMenuSpecialSection{},
+		WebPlacement:         normalizedWebPlacement(webPlacementRaw.String),
+		MenuPublicActive:     menuPublicActiveInt != 0,
+		Completo:             completoInt != 0,
+		LegacySourceTable:    strings.ToUpper(strings.TrimSpace(legacySourceTable.String)),
+		CreatedAt:            createdAtRaw.String,
+		ModifiedAt:           modifiedAtRaw.String,
+		SliderMode:           sliderMode,
+		SliderImages:         []string{},
+	}
+	return item, editorVersion, nil
+}
+
+func (s *Server) loadPublicMenuDetails(ctx context.Context, q publicMenuReader, restaurantID int, menuID int64, groupOnly bool) ([]publicMenuItem, error) {
+	where := activePublicMenuWhere() + ` AND COALESCE(menu_type, 1) NOT IN (2, 4, 6)`
+	args := []any{restaurantID}
+	if groupOnly {
+		where = publicGroupMenuWhere
+		args = append(args, MenuTypeClosedGroup, MenuTypeALaCarteGroup)
+	}
+	if menuID > 0 {
+		where += ` AND id = ?`
+		args = append(args, menuID)
+	}
+	rows, err := q.QueryContext(ctx, portableSQL(`
+		SELECT id, menu_title, price, active, menu_type, menu_subtitle,
+		       show_dish_images, show_section_tabs, show_menu_preview_image, menu_preview_image_path, entrantes, principales, postre, beverage, comments, important_info,
+		       min_party_size, main_dishes_limit, main_dishes_limit_number, included_coffee,
+		       special_menu_image_url, legacy_source_table, created_at, modified_at,
+		       COALESCE(web_placement, 'inside_menus'), COALESCE(menu_public_active, 1), COALESCE(completo, 0),
+		       editor_version, COALESCE(`+sqlFragment("slider_mode", "CAST(slider_mode AS text)")+`, 'default'), `+menuSEOSelect+`
+		FROM menus WHERE `+where+` ORDER BY `+activePublicMenuOrderBy()), args...)
+	if err != nil {
+		return nil, fmt.Errorf("fetch public menus: %w", err)
 	}
 
-	// Slider mode + images (filtered by mode). Absent column → default.
-	item.SliderMode, item.SliderImages = s.loadPublicSliderImages(ctx, restaurantID, menuID)
+	menus := []publicMenuItem{}
+	var ids []int64
+	versions := make(map[int64]int)
+	for rows.Next() {
+		menu, version, err := scanPublicMenu(rows)
+		if err != nil {
+			rows.Close()
+			return nil, fmt.Errorf("read public menus: %w", err)
+		}
+		menus = append(menus, menu)
+		ids = append(ids, menu.ID)
+		versions[menu.ID] = version
+	}
+	rows.Close()
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("read public menus: %w", err)
+	}
+	if len(menus) == 0 {
+		return menus, nil
+	}
 
-	// Fetch sections and dishes
-	sectionByID := make(map[int64]*publicMenuSection, 64)
-	sectionsByMenu := make(map[int64][]*publicMenuSection, 1)
-
-	sectionRows, err := s.db.QueryContext(ctx, nativeSQL(`
-		SELECT id, menu_id, title, COALESCE(display_title, ''), COALESCE(subtitle, ''), COALESCE(tab_label, ''), section_kind, position, COALESCE(annotations_json, ''), cta_json
-		FROM group_menu_sections_v2
-		WHERE restaurant_id = ? AND menu_id = ?
-		ORDER BY position ASC, id ASC
-	`, `
-		SELECT id, menu_id, title, COALESCE(display_title, ''), COALESCE(subtitle, ''), COALESCE(tab_label, ''), section_kind, position, COALESCE(annotations_json, ''), CAST(cta_json AS text)
-		FROM group_menu_sections_v2
-		WHERE restaurant_id = ? AND menu_id = ?
-		ORDER BY position ASC, id ASC
-	`), restaurantID, menuID)
+	args = []any{restaurantID}
+	for _, id := range ids {
+		args = append(args, id)
+	}
+	menuFilter := `restaurant_id = ? AND menu_id IN (` + placeholderList(len(ids)) + `)`
+	sectionByID := make(map[int64]*publicMenuSection)
+	sectionMenuIDs := make(map[int64]int64)
+	sectionsByMenu := make(map[int64][]*publicMenuSection)
+	mirrors := make(map[int64]bool)
+	sectionRows, err := q.QueryContext(ctx, portableSQL(`
+		SELECT id, menu_id, title, COALESCE(display_title, ''), COALESCE(subtitle, ''), COALESCE(tab_label, ''),
+		       section_kind, position, COALESCE(annotations_json, ''), `+sqlFragment("cta_json", "CAST(cta_json AS text)")+`, COALESCE(dessert_source, 'custom')
+		FROM group_menu_sections_v2 WHERE `+menuFilter+`
+		ORDER BY menu_id, position, id
+	`), args...)
 	if err != nil {
-		return publicMenuItem{}, fmt.Errorf("fetch menu sections: %w", err)
+		return nil, fmt.Errorf("fetch menu sections: %w", err)
 	}
 	for sectionRows.Next() {
 		var (
@@ -1598,10 +1602,11 @@ func (s *Server) loadFullPublicMenu(ctx context.Context, restaurantID int, menuI
 			position       int
 			annotationsRaw sql.NullString
 			ctaRaw         sql.NullString
+			dessertSource  string
 		)
-		if err := sectionRows.Scan(&sectionID, &secMenuID, &title, &displayTitle, &subtitle, &tabLabel, &sectionKind, &position, &annotationsRaw, &ctaRaw); err != nil {
+		if err := sectionRows.Scan(&sectionID, &secMenuID, &title, &displayTitle, &subtitle, &tabLabel, &sectionKind, &position, &annotationsRaw, &ctaRaw, &dessertSource); err != nil {
 			sectionRows.Close()
-			return publicMenuItem{}, fmt.Errorf("read menu sections: %w", err)
+			return nil, fmt.Errorf("read menu sections: %w", err)
 		}
 		if strings.TrimSpace(displayTitle) == "" {
 			displayTitle = title
@@ -1620,27 +1625,25 @@ func (s *Server) loadFullPublicMenu(ctx context.Context, restaurantID int, menuI
 		}
 		sectionsByMenu[secMenuID] = append(sectionsByMenu[secMenuID], section)
 		sectionByID[sectionID] = section
+		sectionMenuIDs[sectionID] = secMenuID
+		if isGeneralDessertSection(sectionKind, dessertSource) {
+			mirrors[sectionID] = true
+		}
 	}
 	sectionRows.Close()
 	if err := sectionRows.Err(); err != nil {
-		return publicMenuItem{}, fmt.Errorf("read menu sections: %w", err)
+		return nil, fmt.Errorf("read menu sections: %w", err)
 	}
 
-	dishRows, err := s.db.QueryContext(ctx, nativeSQL(`
-		SELECT id, menu_id, section_id, title_snapshot, COALESCE(description_snapshot, ''), COALESCE(description_enabled, 1), allergens_json, foto_path,
+	dishRows, err := q.QueryContext(ctx, portableSQL(`
+		SELECT id, menu_id, section_id, title_snapshot, COALESCE(description_snapshot, ''), COALESCE(description_enabled, 1), `+sqlFragment("allergens_json", "CAST(allergens_json AS text)")+`, foto_path,
 		       supplement_enabled, supplement_price, price, position
 		FROM group_menu_section_dishes_v2
-		WHERE restaurant_id = ? AND menu_id = ? AND active = 1
-		ORDER BY section_id ASC, position ASC, id ASC
-	`, `
-		SELECT id, menu_id, section_id, title_snapshot, COALESCE(description_snapshot, ''), COALESCE(description_enabled, 1), CAST(allergens_json AS text), foto_path,
-		       supplement_enabled, supplement_price, price, position
-		FROM group_menu_section_dishes_v2
-		WHERE restaurant_id = ? AND menu_id = ? AND active = 1
-		ORDER BY section_id ASC, position ASC, id ASC
-	`), restaurantID, menuID)
+		WHERE `+menuFilter+` AND active = 1
+		ORDER BY section_id, position, id
+	`), args...)
 	if err != nil {
-		return publicMenuItem{}, fmt.Errorf("fetch menu dishes: %w", err)
+		return nil, fmt.Errorf("fetch menu dishes: %w", err)
 	}
 	for dishRows.Next() {
 		var (
@@ -1672,11 +1675,11 @@ func (s *Server) loadFullPublicMenu(ctx context.Context, restaurantID int, menuI
 			&position,
 		); err != nil {
 			dishRows.Close()
-			return publicMenuItem{}, fmt.Errorf("read menu dishes: %w", err)
+			return nil, fmt.Errorf("read menu dishes: %w", err)
 		}
 
 		section := sectionByID[sectionID]
-		if section == nil {
+		if section == nil || sectionMenuIDs[sectionID] != dishMenuID || mirrors[sectionID] {
 			continue
 		}
 
@@ -1685,14 +1688,14 @@ func (s *Server) loadFullPublicMenu(ctx context.Context, restaurantID int, menuI
 			Title:              strings.TrimSpace(title),
 			Description:        publicMenuDescription(description, descriptionEnabled != 0),
 			DescriptionEnabled: descriptionEnabled != 0,
-			FotoURL:            s.publicMenuMediaURL(ctx, restaurantID, fotoPath.String),
+			FotoURL:            fotoPath.String,
 			Allergens:          anySliceToStringList(decodeJSONOrFallback(allergensRaw.String, []any{})),
 			SupplementEnabled:  supplementInt != 0,
 			SupplementPrice:    nil,
 			Price:              nil,
 			Position:           position,
 		}
-		if supplementPrice.Valid {
+		if supplementPrice.Valid && dish.SupplementEnabled {
 			value := supplementPrice.Float64
 			dish.SupplementPrice = &value
 		}
@@ -1705,43 +1708,165 @@ func (s *Server) loadFullPublicMenu(ctx context.Context, restaurantID int, menuI
 	}
 	dishRows.Close()
 	if err := dishRows.Err(); err != nil {
-		return publicMenuItem{}, fmt.Errorf("read menu dishes: %w", err)
+		return nil, fmt.Errorf("read menu dishes: %w", err)
 	}
 
-	// Coordination id: dessert_section_source_v1 - sections that mirror the
-	// general desserts carta serve the carta's dishes, never their own rows.
-	if err := s.applyPublicGeneralDessertMirrors(ctx, restaurantID, []int64{menuID}, sectionByID); err != nil {
-		return publicMenuItem{}, fmt.Errorf("load general desserts: %w", err)
+	if len(mirrors) > 0 {
+		carta, err := loadPublicGeneralDessertDishes(ctx, q, restaurantID)
+		if err != nil {
+			return nil, fmt.Errorf("load general desserts: %w", err)
+		}
+		for id := range mirrors {
+			sectionByID[id].Dishes = append(sectionByID[id].Dishes, carta...)
+		}
 	}
-
-	sectionPointers := sectionsByMenu[menuID]
-	if len(sectionPointers) == 0 {
-		item.Sections = buildFallbackPublicSections(item)
-	} else {
-		sections := make([]publicMenuSection, 0, len(sectionPointers))
-		hasAnyDish := false
-		for _, section := range sectionPointers {
-			if len(section.Dishes) > 0 {
-				hasAnyDish = true
+	menuIndex := make(map[int64]int, len(menus))
+	for i := range menus {
+		item := &menus[i]
+		menuIndex[item.ID] = i
+		sections := sectionsByMenu[item.ID]
+		if groupOnly && (versions[item.ID] >= 2 || len(sections) > 0) {
+			// The separately updated legacy arrays may still list removed dishes.
+			item.Entrantes = []string{}
+			item.Principales = publicMenuPrincipales{TituloPrincipales: "Principal a elegir", Items: []string{}}
+			item.Postre = []string{}
+			for _, section := range sections {
+				item.Sections = append(item.Sections, *section)
+				var titles *[]string
+				switch section.Kind {
+				case "entrantes":
+					titles = &item.Entrantes
+				case "principales":
+					if item.Principales.TituloPrincipales == "Principal a elegir" && strings.TrimSpace(section.Title) != "" {
+						item.Principales.TituloPrincipales = section.Title
+					}
+					titles = &item.Principales.Items
+				case "postres":
+					titles = &item.Postre
+				default:
+					continue
+				}
+				for _, dish := range section.Dishes {
+					*titles = append(*titles, dish.Title)
+				}
 			}
-			sections = append(sections, *section)
-		}
-
-		if !hasAnyDish {
-			item.Sections = buildFallbackPublicSections(item)
 		} else {
-			item.Sections = sections
+			hasAnyDish := false
+			for _, section := range sections {
+				item.Sections = append(item.Sections, *section)
+				hasAnyDish = hasAnyDish || len(section.Dishes) > 0
+			}
+			if !hasAnyDish {
+				item.Sections = buildFallbackPublicSections(*item)
+			}
 		}
 	}
 
-	s.enrichPublicMenu(ctx, restaurantID, &item)
+	if err := loadPublicMenuExtras(ctx, q, menus, menuIndex, args, menuFilter); err != nil {
+		return nil, err
+	}
+	if err := enrichPublicMenuDetails(ctx, q, restaurantID, menus, groupOnly); err != nil {
+		return nil, err
+	}
+	weekdays, err := queryPublicMenuWeekdays(ctx, q, restaurantID, ids)
+	if err != nil {
+		return nil, err
+	}
+	for i := range menus {
+		if m := weekdays[menus[i].ID]; m != nil {
+			menus[i].Weekdays = m
+			menus[i].WeekdaysAvailable = botWeekdaysAvailable(m)
+		}
+	}
+	if !groupOnly {
+		for i := range menus {
+			item := &menus[i]
+			item.SpecialMenuSections = s.loadPublicSpecialMenuSections(ctx, restaurantID, item.ID)
+			item.SpecialDate = s.loadMenuSpecialDate(ctx, restaurantID, item.ID)
+			item.SpecialCta = s.loadPublicSpecialMenuCta(ctx, restaurantID, item.ID)
+		}
+		s.resolvePublicMenuMedia(ctx, restaurantID, menus)
+	}
+	return menus, ctx.Err()
+}
 
-	if m, ok := s.loadPublicMenuWeekdays(ctx, restaurantID, []int64{menuID})[menuID]; ok {
-		item.Weekdays = m
-		item.WeekdaysAvailable = botWeekdaysAvailable(m)
+func loadPublicMenuExtras(ctx context.Context, q publicMenuReader, menus []publicMenuItem, menuIndex map[int64]int, args []any, menuFilter string) error {
+	rows, err := q.QueryContext(ctx, portableSQL(`
+		SELECT m.id, o.name
+		FROM (SELECT id, restaurant_id FROM menus WHERE restaurant_id = ? AND id IN (`+placeholderList(len(menus))+`)) m
+		JOIN restaurant_beverage_options o ON o.restaurant_id = m.restaurant_id AND o.active = 1
+		LEFT JOIN menu_beverage_options b ON b.restaurant_id = m.restaurant_id AND b.menu_id = m.id AND b.beverage_option_id = o.id
+		WHERE COALESCE(b.selected, CASE WHEN o.slug IN ('agua', 'refrescos', 'cerveza-de-barril', 'vino') THEN 1 ELSE 0 END) <> 0
+		ORDER BY m.id, o.is_custom, o.id
+	`), args...)
+	if err != nil {
+		return fmt.Errorf("fetch menu beverage options: %w", err)
+	}
+	for rows.Next() {
+		var id int64
+		var name string
+		if err := rows.Scan(&id, &name); err != nil {
+			rows.Close()
+			return fmt.Errorf("read menu beverage options: %w", err)
+		}
+		mi := menuIndex[id]
+		menus[mi].Settings.BeverageOptions = append(menus[mi].Settings.BeverageOptions, map[string]any{"name": name})
+	}
+	rows.Close()
+	if err := rows.Err(); err != nil {
+		return fmt.Errorf("read menu beverage options: %w", err)
 	}
 
-	return item, ctx.Err()
+	rows, err = q.QueryContext(ctx, portableSQL(`
+		SELECT menu_id, image_path, is_default FROM menu_slider_images
+		WHERE `+menuFilter+` ORDER BY menu_id, position, id
+	`), args...)
+	if err != nil {
+		return fmt.Errorf("fetch menu slider images: %w", err)
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var id int64
+		var path string
+		var defaultImage int
+		if err := rows.Scan(&id, &path, &defaultImage); err != nil {
+			return fmt.Errorf("read menu slider images: %w", err)
+		}
+		menu := &menus[menuIndex[id]]
+		switch menu.SliderMode {
+		case "hidden":
+			continue
+		case "default":
+			if defaultImage != 1 {
+				continue
+			}
+		case "custom":
+			if defaultImage != 0 {
+				continue
+			}
+		}
+		if path = strings.TrimSpace(path); path != "" {
+			menu.SliderImages = append(menu.SliderImages, path)
+		}
+	}
+	return rows.Err()
+}
+
+func (s *Server) resolvePublicMenuMedia(ctx context.Context, restaurantID int, menus []publicMenuItem) {
+	for i := range menus {
+		menu := &menus[i]
+		menu.MenuPreviewImageURL = s.publicMenuMediaURL(ctx, restaurantID, menu.MenuPreviewImageURL)
+		menu.SpecialMenuImageURL = s.publicMenuMediaURL(ctx, restaurantID, menu.SpecialMenuImageURL)
+		for j := range menu.SliderImages {
+			menu.SliderImages[j] = s.publicMenuMediaURL(ctx, restaurantID, menu.SliderImages[j])
+		}
+		for j := range menu.Sections {
+			for k := range menu.Sections[j].Dishes {
+				dish := &menu.Sections[j].Dishes[k]
+				dish.FotoURL = s.publicMenuMediaURL(ctx, restaurantID, dish.FotoURL)
+			}
+		}
+	}
 }
 
 // publicMenuSidebarItem is a minimal representation for the burger nav sidebar.

@@ -164,9 +164,18 @@ func NewServer(db *sql.DB, cfg config.Config) *Server {
 
 func (s *Server) Routes() http.Handler {
 	r := chi.NewRouter()
-	// Compress JSON/text responses. SSE (text/event-stream) and websocket
-	// upgrades are skipped by chi's default compressible-content-type list.
-	r.Use(middleware.Compress(5))
+	// Keep the native SSE writer: chi's compression wrapper hides flush errors.
+	compress := middleware.Compress(5)
+	r.Use(func(next http.Handler) http.Handler {
+		compressed := compress(next)
+		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if strings.TrimPrefix(r.URL.Path, "/api") == publicGroupMenusEventsPath {
+				next.ServeHTTP(w, r)
+				return
+			}
+			compressed.ServeHTTP(w, r)
+		})
+	})
 	websiteBuilder := newWebsiteBuilder(s)
 
 	// The public site has one canonical HTTPS host. Resolve legacy routes here
@@ -181,7 +190,13 @@ func (s *Server) Routes() http.Handler {
 	// Non-restaurant hosts fall through to normal routing.
 	r.Use(func(next http.Handler) http.Handler {
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			s.serveRestaurantSiteIfHost(w, r, next)
+			switch strings.TrimPrefix(r.URL.Path, "/api") {
+			case publicGroupMenusEventsPath, publicGroupMenusSnapshotPath:
+				// The live catalogue is an API even on a host with a static site bundle.
+				next.ServeHTTP(w, r)
+			default:
+				s.serveRestaurantSiteIfHost(w, r, next)
+			}
 		})
 	})
 
@@ -1260,8 +1275,8 @@ func (s *Server) Routes() http.Handler {
 		r.Post("/reservations/modify", s.handleReservationModify)
 		r.With(s.requireAdmin).Post("/menu-visibility", s.handleMenuVisibilityToggle)
 		r.Get("/menus/public", s.handlePublicMenus)
-		r.Get("/public/group-menus/snapshot", s.handlePublicGroupMenusSnapshot)
-		r.Get("/public/group-menus/events", s.handlePublicGroupMenusEvents)
+		r.Get(publicGroupMenusSnapshotPath, s.handlePublicGroupMenusSnapshot)
+		r.Get(publicGroupMenusEventsPath, s.handlePublicGroupMenusEvents)
 		r.Get("/menus/sidebar", s.handlePublicMenusSidebar)
 		r.Get("/public/cafes-seo", s.handlePublicCafesSEO) // cafes_page_seo_v1
 		r.Get("/menus/home", s.handlePublicMenusHome)

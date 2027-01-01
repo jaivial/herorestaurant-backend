@@ -9,7 +9,6 @@ import (
 	"io"
 	"log"
 	"net/http"
-	"slices"
 	"sync"
 	"time"
 
@@ -19,62 +18,37 @@ import (
 const (
 	publicGroupMenuWhere = `restaurant_id = ? AND active = 1 AND is_draft = 0
 		AND COALESCE(menu_public_active, 1) = 1 AND menu_type IN (?, ?)`
-	publicGroupMenusPoll       = 5 * time.Second
-	publicGroupMenusHeartbeat  = 15 * time.Second
-	publicGroupMenusInvalidate = "event: invalidate\ndata: {}\n\n"
+	publicGroupMenusPoll         = 5 * time.Second
+	publicGroupMenusHeartbeat    = 15 * time.Second
+	publicGroupMenusInvalidate   = "event: invalidate\ndata: {}\n\n"
+	publicGroupMenusEventsPath   = "/public/group-menus/events"
+	publicGroupMenusSnapshotPath = "/public/group-menus/snapshot"
 )
 
-func (s *Server) publicGroupMenuIDs(ctx context.Context, restaurantID int) ([]int64, error) {
-	rows, err := s.db.QueryContext(ctx, portableSQL(`SELECT id FROM menus WHERE `+publicGroupMenuWhere+`
-		ORDER BY `+activePublicMenuOrderBy()), restaurantID, MenuTypeClosedGroup, MenuTypeALaCarteGroup)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	var ids []int64
-	for rows.Next() {
-		var id int64
-		if err := rows.Scan(&id); err != nil {
-			return nil, err
-		}
-		ids = append(ids, id)
-	}
-	return ids, rows.Err()
+type publicGroupMenusSnapshot struct {
+	Menus []publicMenuItem `json:"menus"`
 }
 
-func (s *Server) loadPublicGroupMenus(ctx context.Context, restaurantID int) ([]publicMenuItem, error) {
-	ids, err := s.publicGroupMenuIDs(ctx, restaurantID)
+func (s *Server) loadPublicGroupMenus(ctx context.Context, restaurantID int, menuID int64) ([]publicMenuItem, error) {
+	ctx, cancel := context.WithTimeout(ctx, publicGroupMenusPoll)
+	defer cancel()
+	// Pin visibility and all dependent rows to the same committed view.
+	tx, err := s.db.BeginTx(ctx, &sql.TxOptions{Isolation: sql.LevelRepeatableRead, ReadOnly: true})
 	if err != nil {
 		return nil, err
 	}
-	menus := make([]publicMenuItem, 0, len(ids))
-	for _, id := range ids {
-		menu, err := s.loadFullPublicMenu(ctx, restaurantID, id, true)
-		if errors.Is(err, sql.ErrNoRows) {
-			continue
-		}
-		if err != nil {
-			return nil, err
-		}
-		menus = append(menus, menu)
-	}
-	if len(menus) == 0 {
-		return menus, nil
-	}
-
-	// A menu withdrawn while its sections were loading must not leave the server.
-	ids, err = s.publicGroupMenuIDs(ctx, restaurantID)
+	defer tx.Rollback()
+	menus, err := s.loadPublicMenuDetails(ctx, tx, restaurantID, menuID, true)
 	if err != nil {
 		return nil, err
 	}
-	visible := make(map[int64]struct{}, len(ids))
-	for _, id := range ids {
-		visible[id] = struct{}{}
+	if err := tx.Commit(); err != nil {
+		return nil, err
 	}
-	return slices.DeleteFunc(menus, func(menu publicMenuItem) bool {
-		_, ok := visible[menu.ID]
-		return !ok
-	}), nil
+	// Tenant CDN config uses the regular pool; resolve paths after releasing
+	// the transaction's connection (including on a one-connection pool).
+	s.resolvePublicMenuMedia(ctx, restaurantID, menus)
+	return menus, ctx.Err()
 }
 
 func (s *Server) handlePublicGroupMenusSnapshot(w http.ResponseWriter, r *http.Request) {
@@ -84,13 +58,18 @@ func (s *Server) handlePublicGroupMenusSnapshot(w http.ResponseWriter, r *http.R
 		return
 	}
 	w.Header().Set("Cache-Control", "no-store")
-	menus, err := s.loadPublicGroupMenus(r.Context(), restaurantID)
-	if err != nil {
-		log.Printf("public group menu snapshot: restaurant=%d: %v", restaurantID, err)
-		httpx.WriteError(w, http.StatusInternalServerError, "Error fetching group menus")
-		return
+	menus, err := s.loadPublicGroupMenus(r.Context(), restaurantID, 0)
+	if err == nil {
+		var body []byte
+		body, err = json.Marshal(publicGroupMenusSnapshot{Menus: menus})
+		if err == nil {
+			w.Header().Set("Content-Type", "application/json; charset=utf-8")
+			_, _ = w.Write(body)
+			return
+		}
 	}
-	httpx.WriteJSON(w, http.StatusOK, map[string]any{"menus": menus})
+	log.Printf("public group menu snapshot: restaurant=%d: %v", restaurantID, err)
+	httpx.WriteError(w, http.StatusInternalServerError, "Error fetching group menus")
 }
 
 // One database observer per tenant per instance, only while streams are open.
@@ -135,9 +114,7 @@ func (s *Server) subscribePublicGroupMenus(restaurantID int) (*publicGroupMenusW
 }
 
 func (s *Server) publicGroupMenusFingerprint(ctx context.Context, restaurantID int) (digest [sha256.Size]byte, err error) {
-	ctx, cancel := context.WithTimeout(ctx, publicGroupMenusPoll)
-	defer cancel()
-	menus, err := s.loadPublicGroupMenus(ctx, restaurantID)
+	menus, err := s.loadPublicGroupMenus(ctx, restaurantID, 0)
 	if err != nil {
 		return digest, err
 	}
@@ -193,15 +170,19 @@ func (s *Server) handlePublicGroupMenusEvents(w http.ResponseWriter, r *http.Req
 
 	h := w.Header()
 	h.Set("Content-Type", "text/event-stream")
-	h.Set("Cache-Control", "no-cache, no-transform")
+	h.Set("Cache-Control", "no-store, no-transform")
 	h.Set("X-Accel-Buffering", "no")
 	controller := http.NewResponseController(w)
 	send := func(frame string) bool {
-		_ = controller.SetWriteDeadline(time.Now().Add(publicGroupMenusPoll))
+		if err := controller.SetWriteDeadline(time.Now().Add(publicGroupMenusPoll)); err != nil && !errors.Is(err, http.ErrNotSupported) {
+			return false
+		}
 		_, err := io.WriteString(w, frame)
-		flushed := err == nil && controller.Flush() == nil
+		if err != nil || controller.Flush() != nil {
+			return false
+		}
 		_ = controller.SetWriteDeadline(time.Time{})
-		return flushed
+		return true
 	}
 
 	watch, changed, ready, unsubscribe := s.subscribePublicGroupMenus(restaurantID)
