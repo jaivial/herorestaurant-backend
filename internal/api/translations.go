@@ -434,7 +434,7 @@ func (s *Server) enrichPublicMenus(ctx context.Context, restaurantID int, menus 
 				d := &sec.Dishes[di]
 				if dt := dishTr[d.ID]; dt != nil {
 					d.TitleEnglish = translationOr(dt, "title")
-					d.DescriptionEnglish = translationOr(dt, "description")
+					d.DescriptionEnglish = publicMenuDescription(translationOr(dt, "description"), d.DescriptionEnabled)
 				}
 			}
 		}

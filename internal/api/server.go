@@ -50,8 +50,9 @@ type Server struct {
 	// seoLiveIndex is the live public index (sitemap + item route status
 	// codes). Read from the sync timer goroutine, so it is an atomic pointer.
 	// Coordination id: seo_live_index_v1
-	seoLiveIndex atomic.Pointer[seoLiveIndex]
-	specialPages specialPagesCache // special_menu_schedule_v1
+	seoLiveIndex     atomic.Pointer[seoLiveIndex]
+	specialPages     specialPagesCache // special_menu_schedule_v1
+	publicGroupMenus publicGroupMenusWatchSet
 	// fichajeMu serializes check-then-write clock operations. The active-entry
 	// invariant must hold even when two kiosk requests arrive concurrently.
 	fichajeMu sync.Mutex
@@ -1259,6 +1260,8 @@ func (s *Server) Routes() http.Handler {
 		r.Post("/reservations/modify", s.handleReservationModify)
 		r.With(s.requireAdmin).Post("/menu-visibility", s.handleMenuVisibilityToggle)
 		r.Get("/menus/public", s.handlePublicMenus)
+		r.Get("/public/group-menus/snapshot", s.handlePublicGroupMenusSnapshot)
+		r.Get("/public/group-menus/events", s.handlePublicGroupMenusEvents)
 		r.Get("/menus/sidebar", s.handlePublicMenusSidebar)
 		r.Get("/public/cafes-seo", s.handlePublicCafesSEO) // cafes_page_seo_v1
 		r.Get("/menus/home", s.handlePublicMenusHome)

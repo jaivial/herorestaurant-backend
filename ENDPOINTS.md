@@ -4,6 +4,12 @@ The Go server mounts the API router under `/api/*` (primary).
 
 For migration compatibility, a set of legacy endpoints are also exposed at the root path without the `/api` prefix (see `backend/cmd/server/main.go`). This is limited to legacy-style endpoints (mostly `*.php` and legacy backend folders) to avoid colliding with SPA routes like `/vinos`.
 
+## Public group menus (`/api/public/group-menus`)
+
+- `GET /snapshot` → `{"menus":[...]}` (`[]` when empty). Each item is the `menu` object from `GET /api/menus/{menuID}`. Includes only the host restaurant's published, active, publicly visible `closed_group` (2) and `a_la_carte_group` (4) menus. Responses are not cached.
+- `GET /events` → `text/event-stream`. Refetch `/snapshot` on `invalidate` (`data: {}`) without merging with old items: a removed or hidden menu is absent. The first successful observation sends `invalidate` on every connection and reconnection; there is no event history to replay. Subsequent observations coalesce catalog changes, including changes by another backend instance sharing the database. While clients are connected, each instance checks the public view once per restaurant every 5 seconds.
+- Keep the stream uncompressed and unbuffered. It flushes `X-Accel-Buffering: no`, `Cache-Control: no-cache, no-transform`, and a comment heartbeat every 15 seconds. The versioned `deploy/nginx/alqueriavillacarmen.conf` honors that upstream header and uses HTTP/1.1 upstream with `proxy_read_timeout 300s`; any intervening CDN must likewise pass the stream through without buffering or caching.
+
 ## Auth (Admin)
 
 Admin endpoints are protected by `ADMIN_TOKEN`:
