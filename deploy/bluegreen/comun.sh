@@ -112,9 +112,22 @@ exigir_vigilante() {
 
 # --- contenedores ----------------------------------------------------------------------
 contenedor() { python3 "$AQUI/contenedor.py" "$@"; }
-existe() { grep -qx -- "$1" <<<"$(dk ps -a --format '{{.Names}}')"; }
+existe() {
+  local nombres
+  nombres=$(dk ps -a --format '{{.Names}}') || parar "no se puede comprobar el inventario de contenedores"
+  grep -qx -- "$1" <<<"$nombres"
+}
 imagen_de() { dk inspect "$1" --format '{{.Image}}'; }
-estado_de() { dk inspect "$1" --format '{{.State.Status}}' 2>/dev/null || echo no-existe; }
+estado_de() {
+  local estado
+  if estado=$(dk inspect "$1" --format '{{.State.Status}}' 2>/dev/null); then
+    echo "$estado"
+  elif existe "$1"; then
+    return 1
+  else
+    echo no-existe
+  fi
+}
 en_marcha() { [ "$(estado_de "$1")" = running ]; }
 revisar_contenedor() { # contenedor tipo
   dk inspect "$1" | contenedor revisar "$2" || parar "$1 no se puede copiar sin perder configuración"
@@ -156,15 +169,18 @@ matar() { # Con «kill» un contenedor congelado no vuelve a ejecutar nada
   case $(estado_de "$1") in
     paused) dk kill "$1" >/dev/null ;;
     running | restarting) dk stop "$1" >/dev/null ;;
+    exited | created | no-existe) return 0 ;;
+    *) parar "no se conoce el estado de $1; no se puede retirar" ;;
   esac
-  ! en_marcha "$1" || parar "$1 no se ha parado"
+  [ "$(estado_de "$1")" = exited ] || parar "$1 no se ha parado"
 }
 revivir() {
   case $(estado_de "$1") in
     paused) dk unpause "$1" >/dev/null ;;
     running) ;;
     no-existe) parar "no existe $1" ;;
-    *) dk start "$1" >/dev/null ;;
+    exited | created) dk start "$1" >/dev/null ;;
+    *) parar "no se conoce el estado de $1; no se puede arrancar" ;;
   esac
 }
 apartar() { # contenedor nombre: lo para y lo guarda. Repetible

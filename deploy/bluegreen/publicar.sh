@@ -461,7 +461,10 @@ volver() {
 
   if [ "$ETAPA" = reponiendo ]; then
     titulo "2. Volver a la versión anterior"
-    ! con_be || reponer "$N" "$N_AZUL"
+    if con_be && existe "$N_AZUL"; then
+      [ "$(estado_de "$N")" = no-existe ] || parar "no se puede confirmar que el definitivo esté retirado; no se repone el ejecutor anterior"
+      reponer "$N" "$N_AZUL"
+    fi
     ! con_bo || reponer "$P" "$P_AZUL"
     if con_be && [ "$(estado_de "$N")" != running ] && [ "$(estado_de "$N")" != paused ]; then
       esperar_sin_trabajo AL_ARRANCAR 180 || parar "hay mensajes a medias. La web sigue en la versión de paso. Repita «volver»"
