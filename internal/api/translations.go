@@ -201,6 +201,10 @@ func buildEnglishArray(m map[string]string, base string, n int) []string {
 // loadTranslations returns a nested map: entityID -> field -> translated text
 // for the given entity type and language, for the provided entity IDs.
 func (s *Server) loadTranslations(ctx context.Context, restaurantID int, entityType string, ids []int64, lang string) (map[int64]map[string]string, error) {
+	return queryTranslations(ctx, s.db, restaurantID, entityType, ids, lang, nil)
+}
+
+func queryTranslations(ctx context.Context, q publicMenuReader, restaurantID int, entityType string, ids []int64, lang string, sources map[int64]map[string]string) (map[int64]map[string]string, error) {
 	out := make(map[int64]map[string]string, len(ids))
 	if len(ids) == 0 {
 		return out, nil
@@ -218,17 +222,16 @@ func (s *Server) loadTranslations(ctx context.Context, restaurantID int, entityT
 	}
 
 	// padding_batch2_v1: PG compares app.norm (ux__ index); MySQL text unchanged.
-	query := sqlFragment(`
-		SELECT entity_id, field_name, translated_text
-		FROM dish_translations
-		WHERE restaurant_id = ? AND entity_type = ? AND lang = ?
-		  AND entity_id IN (`, `
-		SELECT entity_id, field_name, translated_text
-		FROM dish_translations
-		WHERE restaurant_id = ? AND app.norm(entity_type) = app.norm(?) AND app.norm(lang) = app.norm(?)
-		  AND entity_id IN (`) + strings.Join(placeholders, ",") + `)`
+	fields := "entity_id, field_name, translated_text"
+	if sources != nil {
+		fields += ", source_hash"
+	}
+	query := `SELECT ` + fields + ` FROM dish_translations WHERE restaurant_id = ? AND ` + sqlFragment(
+		`entity_type = ? AND lang = ?`,
+		`app.norm(entity_type) = app.norm(?) AND app.norm(lang) = app.norm(?)`,
+	) + ` AND entity_id IN (` + strings.Join(placeholders, ",") + `)`
 
-	rows, err := s.db.QueryContext(ctx, portableSQL(query), args...) // lowercase columns, IN (?...) list: portable
+	rows, err := q.QueryContext(ctx, portableSQL(query), args...)
 	if err != nil {
 		return out, err
 	}
@@ -240,7 +243,18 @@ func (s *Server) loadTranslations(ctx context.Context, restaurantID int, entityT
 			field    string
 			text     string
 		)
-		if err := rows.Scan(&entityID, &field, &text); err != nil {
+		if sources != nil {
+			var sourceHash string
+			if err := rows.Scan(&entityID, &field, &text, &sourceHash); err != nil {
+				return out, err
+			}
+			// Translation writes are asynchronous and can finish out of
+			// order; a previous field value must not reappear in English.
+			source := strings.TrimSpace(sources[entityID][field])
+			if source == "" || hashText(source) != sourceHash {
+				continue
+			}
+		} else if err := rows.Scan(&entityID, &field, &text); err != nil {
 			return out, err
 		}
 		if out[entityID] == nil {
@@ -392,27 +406,77 @@ func (s *Server) translateSectionDish(ctx context.Context, restaurantID int, dis
 // enrichPublicMenus bulk-loads translations for a slice of public menu items
 // (including their sections and dishes) and applies the English fields.
 func (s *Server) enrichPublicMenus(ctx context.Context, restaurantID int, menus []publicMenuItem) {
+	_ = enrichPublicMenuDetails(ctx, s.db, restaurantID, menus, false)
+}
+
+func enrichPublicMenuDetails(ctx context.Context, q publicMenuReader, restaurantID int, menus []publicMenuItem, strict bool) error {
 	if len(menus) == 0 {
-		return
+		return nil
 	}
 	menuIDs := make([]int64, 0, len(menus))
-	sectionIDs := make([]int64, 0, 32)
-	dishIDs := make([]int64, 0, 128)
+	var sectionIDs, dishIDs []int64
+	var menuSources, sectionSources, dishSources map[int64]map[string]string
+	if strict {
+		menuSources = make(map[int64]map[string]string, len(menus))
+		sectionSources = make(map[int64]map[string]string)
+		dishSources = make(map[int64]map[string]string)
+	}
 	for i := range menus {
-		menuIDs = append(menuIDs, menus[i].ID)
-		for si := range menus[i].Sections {
-			sectionIDs = append(sectionIDs, menus[i].Sections[si].ID)
-			for di := range menus[i].Sections[si].Dishes {
-				if id := menus[i].Sections[si].Dishes[di].ID; id > 0 {
-					dishIDs = append(dishIDs, id)
+		menu := &menus[i]
+		menuIDs = append(menuIDs, menu.ID)
+		if strict {
+			fields := map[string]string{"menu_title": menu.MenuTitle}
+			addTranslationSources(fields, "menu_subtitle", menu.MenuSubtitle)
+			addTranslationSources(fields, "comments", menu.Settings.Comments)
+			addTranslationSources(fields, "important_info", menu.Settings.ImportantInfo)
+			if len(menu.Sections) > 0 && menu.Sections[0].ID == 0 {
+				fields["principales_title"] = menu.Principales.TituloPrincipales
+				for _, section := range menu.Sections {
+					prefix := section.Kind
+					if prefix == "postres" {
+						prefix = "postre"
+					}
+					for j, dish := range section.Dishes {
+						fields[arrayFieldName(prefix, j)] = dish.Title
+					}
+				}
+			}
+			menuSources[menu.ID] = fields
+		}
+		for si := range menu.Sections {
+			section := &menu.Sections[si]
+			if section.ID > 0 {
+				sectionIDs = append(sectionIDs, section.ID)
+				if strict {
+					fields := map[string]string{"title": section.Title}
+					addTranslationSources(fields, "annotations", section.Annotations)
+					sectionSources[section.ID] = fields
+				}
+			}
+			for di := range section.Dishes {
+				dish := &section.Dishes[di]
+				if dish.ID > 0 {
+					dishIDs = append(dishIDs, dish.ID)
+					if strict {
+						dishSources[dish.ID] = map[string]string{"title": dish.Title, "description": dish.Description}
+					}
 				}
 			}
 		}
 	}
 
-	menuTr, _ := s.loadTranslations(ctx, restaurantID, entityMenus, menuIDs, translationLang)
-	secTr, _ := s.loadTranslations(ctx, restaurantID, entitySections, sectionIDs, translationLang)
-	dishTr, _ := s.loadTranslations(ctx, restaurantID, entitySectionDishes, dishIDs, translationLang)
+	menuTr, err := queryTranslations(ctx, q, restaurantID, entityMenus, menuIDs, translationLang, menuSources)
+	if err != nil && strict {
+		return fmt.Errorf("read menu translations: %w", err)
+	}
+	secTr, err := queryTranslations(ctx, q, restaurantID, entitySections, sectionIDs, translationLang, sectionSources)
+	if err != nil && strict {
+		return fmt.Errorf("read section translations: %w", err)
+	}
+	dishTr, err := queryTranslations(ctx, q, restaurantID, entitySectionDishes, dishIDs, translationLang, dishSources)
+	if err != nil && strict {
+		return fmt.Errorf("read dish translations: %w", err)
+	}
 
 	for i := range menus {
 		m := &menus[i]
@@ -423,7 +487,7 @@ func (s *Server) enrichPublicMenus(ctx context.Context, restaurantID int, menus 
 			m.Settings.ImportantInfoEnglish = buildEnglishArray(mt, "important_info", len(m.Settings.ImportantInfo))
 		}
 		// Enrich fallback sections (ID=0, used by closed_conventional / a_la_carte)
-		s.enrichFallbackSections(m, menuTr)
+		enrichFallbackSections(m, menuTr)
 		for si := range m.Sections {
 			sec := &m.Sections[si]
 			if st := secTr[sec.ID]; st != nil {
@@ -434,10 +498,17 @@ func (s *Server) enrichPublicMenus(ctx context.Context, restaurantID int, menus 
 				d := &sec.Dishes[di]
 				if dt := dishTr[d.ID]; dt != nil {
 					d.TitleEnglish = translationOr(dt, "title")
-					d.DescriptionEnglish = translationOr(dt, "description")
+					d.DescriptionEnglish = publicMenuDescription(translationOr(dt, "description"), d.DescriptionEnabled)
 				}
 			}
 		}
+	}
+	return nil
+}
+
+func addTranslationSources(fields map[string]string, base string, lines []string) {
+	for i, line := range lines {
+		fields[arrayFieldName(base, i)] = line
 	}
 }
 
@@ -461,19 +532,9 @@ func applyPublicHomeMenuTranslations(menus []publicMenuItemHome, all map[int64]m
 	}
 }
 
-// enrichPublicMenu enriches a single public menu item.
-func (s *Server) enrichPublicMenu(ctx context.Context, restaurantID int, m *publicMenuItem) {
-	if m == nil {
-		return
-	}
-	one := []publicMenuItem{*m}
-	s.enrichPublicMenus(ctx, restaurantID, one)
-	*m = one[0]
-}
-
 // enrichFallbackSections populates _english fields on fallback sections (ID=0)
 // by reading entrantes.X / principales.X / postre.X translations from menuTr.
-func (s *Server) enrichFallbackSections(m *publicMenuItem, menuTr map[int64]map[string]string) {
+func enrichFallbackSections(m *publicMenuItem, menuTr map[int64]map[string]string) {
 	if m == nil || len(m.Sections) == 0 || m.Sections[0].ID != 0 {
 		return
 	}

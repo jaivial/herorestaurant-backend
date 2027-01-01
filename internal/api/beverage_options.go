@@ -1,6 +1,7 @@
 package api
 
 import (
+	"context"
 	"database/sql"
 	"encoding/json"
 	"net/http"
@@ -31,8 +32,8 @@ func defaultBeverageSlug(slug string) bool {
 	return false
 }
 
-func (s *Server) loadMenuBeverageOptions(restaurantID int, menuID int64) ([]beverageOption, error) {
-	rows, err := s.db.Query(portableSQL(`
+func (s *Server) loadMenuBeverageOptions(ctx context.Context, restaurantID int, menuID int64) ([]beverageOption, error) {
+	rows, err := s.db.QueryContext(ctx, portableSQL(`
 		SELECT o.id, o.slug, o.name, o.is_custom,
 		       COALESCE(m.selected, CASE WHEN o.slug IN ('agua', 'refrescos', 'cerveza-de-barril', 'vino') THEN 1 ELSE 0 END)
 		FROM restaurant_beverage_options o
@@ -62,8 +63,8 @@ func (s *Server) loadMenuBeverageOptions(restaurantID int, menuID int64) ([]beve
 	return options, rows.Err()
 }
 
-func (s *Server) selectedMenuBeverageNames(restaurantID int, menuID int64) ([]string, error) {
-	options, err := s.loadMenuBeverageOptions(restaurantID, menuID)
+func (s *Server) selectedMenuBeverageNames(ctx context.Context, restaurantID int, menuID int64) ([]string, error) {
+	options, err := s.loadMenuBeverageOptions(ctx, restaurantID, menuID)
 	if err != nil {
 		return nil, err
 	}
@@ -184,7 +185,7 @@ func (s *Server) handleBOBeverageOptionsList(w http.ResponseWriter, r *http.Requ
 		httpx.WriteJSON(w, http.StatusBadRequest, map[string]any{"success": false, "message": "Invalid menu id"})
 		return
 	}
-	options, err := s.loadMenuBeverageOptions(a.ActiveRestaurantID, menuID)
+	options, err := s.loadMenuBeverageOptions(r.Context(), a.ActiveRestaurantID, menuID)
 	if err != nil {
 		httpx.WriteError(w, http.StatusInternalServerError, "Error cargando bebidas")
 		return
@@ -223,7 +224,7 @@ func (s *Server) handleBOBeverageOptionsWSMessage(r *http.Request, restaurantID 
 	var response map[string]any
 	switch strings.ToLower(strings.TrimSpace(msg.Type)) {
 	case "beverage_list", "beverage_refresh":
-		options, err := s.loadMenuBeverageOptions(restaurantID, menuID)
+		options, err := s.loadMenuBeverageOptions(r.Context(), restaurantID, menuID)
 		if err != nil {
 			response = map[string]any{"type": "beverage_error", "message": "Error cargando bebidas"}
 		} else {
@@ -240,7 +241,7 @@ func (s *Server) handleBOBeverageOptionsWSMessage(r *http.Request, restaurantID 
 			break
 		}
 		logCheckpoint(r, "menu_beverage_persisted", "menu_id", strconv.FormatInt(menuID, 10), "option_id", strconv.FormatInt(msg.OptionID, 10))
-		options, _ := s.loadMenuBeverageOptions(restaurantID, menuID)
+		options, _ := s.loadMenuBeverageOptions(r.Context(), restaurantID, menuID)
 		response = map[string]any{"type": "beverage_options", "menu_id": menuID, "options": options}
 	case "beverage_create":
 		option, err := s.createRestaurantBeverageOption(restaurantID, msg.Name)
@@ -249,7 +250,7 @@ func (s *Server) handleBOBeverageOptionsWSMessage(r *http.Request, restaurantID 
 			break
 		}
 		logCheckpoint(r, "menu_beverage_custom_created", "menu_id", strconv.FormatInt(menuID, 10), "option_id", strconv.FormatInt(option.ID, 10))
-		options, _ := s.loadMenuBeverageOptions(restaurantID, menuID)
+		options, _ := s.loadMenuBeverageOptions(r.Context(), restaurantID, menuID)
 		response = map[string]any{"type": "beverage_options", "menu_id": menuID, "options": options}
 	case "beverage_delete":
 		if msg.OptionID <= 0 {
@@ -261,7 +262,7 @@ func (s *Server) handleBOBeverageOptionsWSMessage(r *http.Request, restaurantID 
 			break
 		}
 		logCheckpoint(r, "menu_beverage_custom_deleted", "menu_id", strconv.FormatInt(menuID, 10), "option_id", strconv.FormatInt(msg.OptionID, 10))
-		options, _ := s.loadMenuBeverageOptions(restaurantID, menuID)
+		options, _ := s.loadMenuBeverageOptions(r.Context(), restaurantID, menuID)
 		response = map[string]any{"type": "beverage_options", "menu_id": menuID, "options": options}
 	default:
 		return
@@ -287,8 +288,8 @@ func (s *Server) beverageOptionBelongs(restaurantID int, optionID int64) bool {
 	return found > 0
 }
 
-func (s *Server) menuBeverageOptionsPayload(restaurantID int, menuID int64) []map[string]any {
-	names, err := s.selectedMenuBeverageNames(restaurantID, menuID)
+func (s *Server) menuBeverageOptionsPayload(ctx context.Context, restaurantID int, menuID int64) []map[string]any {
+	names, err := s.selectedMenuBeverageNames(ctx, restaurantID, menuID)
 	if err != nil {
 		return []map[string]any{}
 	}

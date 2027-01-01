@@ -184,31 +184,27 @@ func (s *Server) applyGeneralDessertMirrors(r *http.Request, restaurantID int, s
 // the public payload, so a mirroring section renders exactly what
 // /app/comida/postres holds.
 // Coordination id: dessert_section_source_v1
-func (s *Server) publicGeneralDessertDishes(ctx context.Context, restaurantID int) ([]publicMenuDish, error) {
-	_, carrierSectionID, err := s.resolveGeneralDessertsSectionID(ctx, restaurantID)
-	if err != nil {
-		return nil, err
-	}
-
-	rows, err := s.db.QueryContext(ctx, nativeSQL(`
+func loadPublicGeneralDessertDishes(ctx context.Context, q publicMenuReader, restaurantID int) ([]publicMenuDish, error) {
+	rows, err := q.QueryContext(ctx, portableSQL(`
 		SELECT d.id, d.title_snapshot,
 		       COALESCE(NULLIF(TRIM(d.description_snapshot), ''), c.description, '') AS description_snapshot,
-		       COALESCE(d.description_enabled, 1), d.allergens_json, d.foto_path,
+		       COALESCE(d.description_enabled, 1), `+sqlFragment("d.allergens_json", "CAST(d.allergens_json AS text)")+`, d.foto_path,
 		       d.supplement_enabled, d.supplement_price, d.price, d.position
-		FROM group_menu_section_dishes_v2 d
-		LEFT JOIN menu_dishes_catalog c ON c.id = d.catalog_dish_id
-		WHERE d.restaurant_id = ? AND d.section_id = ? AND d.active = 1
-		ORDER BY d.position ASC, d.id ASC
-	`, `
-		SELECT d.id, d.title_snapshot,
-		       COALESCE(NULLIF(TRIM(d.description_snapshot), ''), c.description, '') AS description_snapshot,
-		       COALESCE(d.description_enabled, 1), CAST(d.allergens_json AS text), d.foto_path,
-		       d.supplement_enabled, d.supplement_price, d.price, d.position
-		FROM group_menu_section_dishes_v2 d
-		LEFT JOIN menu_dishes_catalog c ON c.id = d.catalog_dish_id
-		WHERE d.restaurant_id = ? AND d.section_id = ? AND d.active = 1
-		ORDER BY d.position ASC, d.id ASC
-	`), restaurantID, carrierSectionID)
+		FROM (
+		    SELECT m.id AS menu_id, sec.id AS section_id, m.restaurant_id
+		    FROM menus m
+		    JOIN group_menu_sections_v2 sec
+		      ON sec.menu_id = m.id AND sec.restaurant_id = m.restaurant_id AND sec.section_kind = 'postres'
+		    WHERE m.restaurant_id = ? AND UPPER(COALESCE(m.legacy_source_table, '')) = 'POSTRES'
+		      AND m.active = 1 AND m.is_draft = 0 AND COALESCE(m.menu_public_active, 1) = 1
+		    ORDER BY m.id, sec.position, sec.id LIMIT 1
+		) src
+		JOIN group_menu_section_dishes_v2 d
+		  ON d.restaurant_id = src.restaurant_id AND d.menu_id = src.menu_id AND d.section_id = src.section_id
+		LEFT JOIN menu_dishes_catalog c ON c.id = d.catalog_dish_id AND c.restaurant_id = d.restaurant_id
+		WHERE d.active = 1
+		ORDER BY d.position, d.id
+	`), restaurantID)
 	if err != nil {
 		return nil, err
 	}
@@ -237,7 +233,7 @@ func (s *Server) publicGeneralDessertDishes(ctx context.Context, restaurantID in
 			Title:              strings.TrimSpace(title),
 			Description:        publicMenuDescription(description.String, descriptionEnabled != 0),
 			DescriptionEnabled: descriptionEnabled != 0,
-			FotoURL:            s.publicMenuMediaURL(ctx, restaurantID, fotoPath.String),
+			FotoURL:            fotoPath.String,
 			Allergens:          anySliceToStringList(decodeJSONOrFallback(allergensRaw.String, []any{})),
 			SupplementEnabled:  supplementInt != 0,
 			Position:           position,
@@ -518,9 +514,12 @@ func (s *Server) applyPublicGeneralDessertMirrors(ctx context.Context, restauran
 			continue
 		}
 		if !loaded {
-			carta, err = s.publicGeneralDessertDishes(ctx, restaurantID)
+			carta, err = loadPublicGeneralDessertDishes(ctx, s.db, restaurantID)
 			if err != nil {
 				return err
+			}
+			for i := range carta {
+				carta[i].FotoURL = s.publicMenuMediaURL(ctx, restaurantID, carta[i].FotoURL)
 			}
 			loaded = true
 		}
