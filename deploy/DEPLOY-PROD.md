@@ -83,22 +83,25 @@ deploy/release-backend-prod.sh volver    # vuelta atrás, también sin cortes
 | 3. Construir | Exporta los commits, construye y revisa el contenido de las imágenes | `FALTAN` si se pierde alguna página |
 | 4. Al lado | Arranca la versión nueva en 18380 y 18311, solo en `127.0.0.1`, sin envíos automáticos y sin ejecutar envíos de tarjetas | |
 | 5. Cambiar | nginx pasa a la versión nueva | `CAMBIAR` |
-| 6. Retirar | Espera a que la anterior acabe peticiones y envíos, y la congela | |
-| 7. Definitiva | Arranca en 8080 y 3011, ya con envíos, y nginx vuelve a esos puertos | `DEFINITIVA` |
+| 6. Retirar | Comprueba que se han drenado las peticiones del backend anterior, que todavía puede enviar | |
+| 7. Definitiva | Drena y para al anterior, arranca el definitivo en 8080 y 3011, y nginx vuelve a esos puertos | `DEFINITIVA` |
 | 8. Comprobar | Todas las direcciones del mapa del sitio, el panel y los recordatorios | |
 
-Los pasos 5 a 7 conviene hacerlos seguidos: entre medias no salen recordatorios (se ponen al día al
-terminar). No hay que lanzar campañas ni imágenes con IA hasta el final; con una campaña enviándose,
+Los pasos 5 a 7 conviene hacerlos seguidos. Los recordatorios que queden en cola se ponen al día al
+terminar. No hay que lanzar campañas ni imágenes con IA hasta el final; con una campaña enviándose,
 no empieza. `REACTIVAR-BOT` aparece si el bot se ha callado por error en algún chat: hay que escribirla.
 
 **Tarjetas regalo.** Durante `CAMBIAR` y `volver`, la versión de paso sigue aceptando pagos y reenvíos:
 guarda los pedidos, tarjetas y envíos, pero no llama a los proveedores. Solo envía la versión que estaba
 activa hasta terminar sus peticiones y quedar parada; la siguiente se pone al día con la cola. Si una
-conexión al backend saliente no termina, el cambio se aplaza sin cerrar esa conexión ni cortar la web.
+conexión al panel o al backend saliente no termina, el cambio se aplaza sin cerrarla ni cortar la web.
+Al pasar del ejecutor anterior al definitivo también se aplaza el relevo si quedan reintentos sin
+acuses verificables: el anterior pudo enviar una parte sin dejar constancia. Contraste esos envíos
+con el proveedor antes de repetir `publicar`; no los fuerce ni borre acuses.
 
 **Por qué dos cambios.** Dos backends con envíos automáticos mandarían WhatsApp repetidos. La
 versión de paso arranca con `BO_DISABLE_BACKGROUND_WORKERS=1`; la definitiva solo arranca cuando la
-anterior está congelada y sin envíos a medias.
+anterior se ha parado sin peticiones ni envíos a medias.
 
 **Solo backoffice.** El backend no se toca. Mientras el panel de 3011 se cambia, unos segundos, falla
 el diseño de campañas por IA, que el backend pide a ese puerto.
@@ -132,7 +135,10 @@ No reactiva un ejecutor anterior si una entrega pendiente o en reintento conserv
 envío, aunque aún no venza el reintento: el binario que no conoce esos acuses volvería a enviar esa
 parte. Deje al backend compatible terminar o conciliar el envío y repita `volver`. Si se detectó tras
 pasar el tráfico a la versión de paso, esta sigue atendiendo y el compatible sigue enviando. No borre
-acuses ni fuerce la vuelta. Si el compatible ya se había parado, reanude `publicar` para recuperarlo.
+acuses ni fuerce la vuelta. Si no queda un contenedor compatible que reactivar, el script conserva
+la web de paso e indica reanudar `publicar` con los mismos commits. Si se interrumpió la vuelta
+después de arrancar la versión anterior o cambiar el tráfico, repita `volver`: el script no vuelve
+a retirar al ejecutor que ya fue repuesto.
 
 **Primera vez tras el 31 de diciembre de 2026.** Aquella se hizo con scripts de un solo uso. Tiene que
 estar cerrada (`./6-cerrar.sh`); si no, el paso 1 para porque hay dos versiones en marcha. Pedirá

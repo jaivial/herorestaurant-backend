@@ -429,6 +429,9 @@ func (s *Service) MarkPaid(ctx context.Context, orderID int64, paymentIntent str
 			lines = append(lines, l)
 		}
 		rows.Close()
+		if err := rows.Err(); err != nil {
+			return nil, false, err
+		}
 		for _, l := range lines {
 			for i := 0; i < l.qty; i++ {
 				tok, _ := uuid.NewV7()

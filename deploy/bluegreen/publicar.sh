@@ -33,10 +33,10 @@ elegir_publicacion() { # backend backoffice web sufijo
     case ${ETAPA:-} in
       '' | cerrado | vuelta) ;;
       final) [ -n "${COMPROBADO:-}" ] && parar "la publicación $previa está hecha, sin cerrar. Ejecute antes «cerrar» o «volver»" ;;
-      cambiando-final | volviendo) parar "la publicación $previa se cortó durante un cambio. Ejecute «volver»" ;;
+      volviendo | reponiendo | limpiando-vuelta) parar "la vuelta $previa sigue abierta. Ejecute «volver»" ;;
     esac
     case ${ETAPA:-} in
-      levantando | preparado | verde | verde-solo | final)
+      levantando | preparado | verde | verde-solo | cambiando-final | final)
         coincide "$1" "${BE:-}" && coincide "$2" "${BO:-}" && { [ -z "$3" ] || coincide "$3" "${WEB:-}"; } ||
           parar "hay otra publicación a medias ($previa). Repita su orden para terminarla o ejecute «volver»"
         decir "sigue la publicación $SUFIJO (etapa: $ETAPA)"
@@ -235,15 +235,13 @@ cambiar() {
   panel_bien "$VERDE_BO" || parar "el panel nuevo no responde. No se ha cambiado nada. Para quitarlo: «volver»"
   exigir_vigilante
   decir "Hasta el final no hay que lanzar campañas ni imágenes con IA."
-  ! con_be || decir "Desde aquí y hasta el paso 7 no salen recordatorios: se ponen al día solos. Conviene hacerlo seguido."
+  ! con_be || decir "Conviene completar el relevo seguido. Los recordatorios que queden en cola se ponen al día solos."
   confirmar "Va a cambiar nginx a los puertos ${v[*]}. La versión actual sigue en marcha." CAMBIAR
   guardar T_CAMBIO "$(hora_base)"
   guardar T_PRIMERO "$T_CAMBIO"
   guardar ETAPA verde
-  conmutar "${v[@]}" || {
-    guardar ETAPA preparado
-    parar "no se ha cambiado: la web sigue en la versión de antes. Se puede repetir"
-  }
+  # Aunque nginx restaure el destino anterior, verde pudo aceptar peticiones.
+  conmutar "${v[@]}" || parar "no se pudo confirmar el cambio. Ejecute «volver» para drenar la versión de paso"
 }
 retirar_anterior() {
   titulo "6. Retirar la versión anterior"
@@ -252,28 +250,12 @@ retirar_anterior() {
   guardar T_CAMBIO "$(hora_base)"
   ! con_be || revisar_mapa "$VERDE_BE" || parar "faltan páginas en la versión nueva. Ejecute «volver»"
   exigir_vigilante
-  drenar "$PUERTO_BO" "panel anterior" "$ESPERA_PANEL_VIEJO"
-  if con_be; then
-    # Sin backend nuevo, el panel anterior sigue hasta el paso 7: el backend lo usa para diseñar campañas.
-    matar "$P"
-    drenar_web "$PUERTO_BE" "web anterior"
-    sleep "$MARGEN_TAREAS"
-    congelar_limpio "$N" "$PUERTO_BE" legado
-    avisar_recordatorios
-    revisar_pausas "$T_PRIMERO"
-  fi
+  ! con_be || drenar_seguro "$PUERTO_BE" "web anterior" "$ESPERA_WEB_VIEJA"
   guardar ETAPA verde-solo
 }
 
 deshacer_definitiva() { # texto
-  if [ "$ETAPA" = cambiando-final ]; then
-    nginx_en "$(puertos_verdes)" || parar "$1. Ejecute «volver»"
-    guardar T_CAMBIO "$(hora_base)"
-  fi
-  guardar ETAPA verde-solo
-  ! con_be || quitar_definitiva
-  if con_bo; then ! existe "$P_AZUL" || descartar "$P"; else matar "$P"; fi
-  parar "$1. La web sigue en la versión nueva de paso. Repita la misma orden o ejecute «volver»"
+  parar "$1. La web sigue en la de paso. Repita «publicar» o ejecute «volver»"
 }
 dejar_definitiva() {
   local t0
@@ -285,14 +267,27 @@ dejar_definitiva() {
   decir "Los clientes están en la versión nueva. Es el momento de mirar la web y el panel."
   decir "Lo anterior queda guardado, parado, como …-azul-$SUFIJO."
   confirmar "Va a arrancar la versión definitiva y a pasar a ella." DEFINITIVA
+  drenar_seguro "$PUERTO_BO" "panel anterior" "$ESPERA_PANEL_VIEJO"
   if con_be; then
     # Un «volver» cortado, o un reinicio del servidor, deja la anterior en marcha y enviando.
     if ! existe "$N_AZUL"; then
+      [ "$(imagen_de "$N")" = "$IMG_PREVIA_BE" ] || parar "el backend que se va a retirar no es el anterior"
       case $(estado_de "$N") in
-        running | paused) congelar_limpio "$N" "$PUERTO_BE" legado ;;
+        running | paused)
+          sleep "$MARGEN_TAREAS"
+          congelar_limpio "$N" "$PUERTO_BE" legado
+          regalos_admiten_corte || parar "el anterior tiene reintentos sin acuses verificables. La web sigue en la de paso. Revise las entregas con el proveedor antes de repetir «publicar»"
+          matar "$N"
+          [ "$(estado_de "$N")" = exited ] || parar "el ejecutor anterior no está parado"
+          CONGELADO=''
+          ;;
         exited) ;;
         *) parar "no se puede confirmar el estado del backend anterior" ;;
       esac
+      if ! regalos_admiten_corte; then
+        revivir "$N"
+        parar "el anterior tiene reintentos sin acuses verificables o no se pudo comprobar. Se mantiene la web de paso y el ejecutor anterior. Revise las entregas con el proveedor antes de repetir «publicar»"
+      fi
       apartar "$N" "$N_AZUL"
     fi
     [ "$(estado_de "$N_AZUL")" = exited ] || parar "el ejecutor anterior no está parado"
@@ -321,7 +316,15 @@ dejar_definitiva() {
   ! con_be || misma_web "$PUERTO_BE" "$VERDE_BE" || deshacer_definitiva "la versión definitiva no responde como la de paso"
   guardar T_CAMBIO "$(hora_base)"
   guardar ETAPA cambiando-final
-  conmutar "$PUERTO_BE" "$PUERTO_BO" || deshacer_definitiva "nginx no ha cambiado"
+}
+pasar_definitiva() {
+  if [ "$(puertos_actuales)" = "$PUERTO_BE $PUERTO_BO" ]; then
+    nginx_en "$PUERTO_BE $PUERTO_BO" || parar "no se confirma el cambio a la definitiva. Ejecute «volver»"
+  else
+    exigir_verde_solo_encola_regalos
+    nginx_en "$(puertos_verdes)" || parar "nginx no apunta a la versión de paso. Ejecute «volver»"
+    conmutar "$PUERTO_BE" "$PUERTO_BO" || parar "no se pudo confirmar el cambio. Repita «publicar» o ejecute «volver»"
+  fi
   guardar ETAPA final
 }
 comprobar_final() {
@@ -376,6 +379,7 @@ publicar() {
   [ "$ETAPA" != preparado ] || cambiar
   [ "$ETAPA" != verde ] || retirar_anterior
   [ "$ETAPA" != verde-solo ] || dejar_definitiva
+  [ "$ETAPA" != cambiando-final ] || pasar_definitiva
   comprobar_final
 }
 
@@ -386,7 +390,8 @@ cerrar() {
   nginx_en "$PUERTO_BE $PUERTO_BO" || parar "nginx no apunta a los puertos de siempre, o la web no responde bien"
   ! con_be || esperar_bot 60 || parar "el bot aún contesta mensajes en la versión de paso. Repita dentro de un minuto"
   confirmar "Va a parar la versión de paso. La web no se corta." CERRAR
-  ! con_be || drenar_web "$VERDE_BE" "web de paso"
+  drenar_seguro "$VERDE_BO" "panel de paso" "$ESPERA_PANEL_VIEJO"
+  ! con_be || drenar_seguro "$VERDE_BE" "web de paso" "$ESPERA_WEB_VIEJA"
   matar "$PV"
   ! con_be || matar "$NV"
   nginx_responde || parar "la web no responde bien. Ejecute «volver»"
@@ -416,57 +421,69 @@ volver() {
   abrir_vigilante
   confirmar "Va a volver a la versión anterior. Las reservas y los cambios en la base se conservan." VOLVER
 
-  exigir_verde_solo_encola_regalos
-  if [[ $ETAPA =~ ^(cambiando-final|final|cerrado)$ ]]; then
-    ! con_be || regalos_admiten_volver ||
-      parar "volver podría repetir envíos de regalos. Deje al backend compatible resolverlos y repita «volver»"
-    titulo "1. Pasar a la versión de paso para dejar libres los puertos"
-    [ "$(imagen_de "$P")" = "$(dk image inspect "$(imagen_panel)" --format '{{.Id}}')" ] || parar "el panel en marcha no es el de esta publicación"
-    ! con_be || [ "$(imagen_de "$N")" = "$(dk image inspect "$IMG_BE:$SUFIJO" --format '{{.Id}}')" ] || parar "el backend en marcha no es el de esta publicación"
-    ! con_be || revivir "$NV"
-    revivir "$PV"
-    ! con_be || esperar_puerto "$VERDE_BE" /healthz 60 || parar "la versión de paso no responde. La web sigue en la definitiva"
-    esperar_puerto "$VERDE_BO" /login 60 || parar "el panel de paso no responde. La web sigue en la definitiva"
-    guardar T_CAMBIO "$(hora_base)"
-    conmutar "${v[@]}" || parar "nginx no ha cambiado: la web sigue en la definitiva"
-    guardar ETAPA volviendo
-  fi
+  case $ETAPA in
+    cambiando-final | final | cerrado)
+      ! con_be || regalos_admiten_volver ||
+        parar "volver podría repetir envíos de regalos. Deje al backend compatible resolverlos y repita «volver»"
+      [ "$(imagen_de "$P")" = "$(dk image inspect "$(imagen_panel)" --format '{{.Id}}')" ] || parar "el panel en marcha no es el de esta publicación"
+      ! con_be || [ "$(imagen_de "$N")" = "$(dk image inspect "$IMG_BE:$SUFIJO" --format '{{.Id}}')" ] || parar "el backend en marcha no es el de esta publicación"
+      guardar ETAPA volviendo
+      ;;
+    verde | verde-solo) guardar ETAPA volviendo ;;
+  esac
   if [ "$ETAPA" = volviendo ]; then
-    drenar "$PUERTO_BO" "panel definitivo" "$ESPERA_PANEL_VIEJO"
-    matar "$P"
-    if con_be; then
-      congelar_limpio "$N" "$PUERTO_BE" reserva
-      if ! regalos_admiten_volver; then
-        descongelar "$N"
-        parar "volver podría repetir envíos de regalos. La web sigue en la de paso y el definitivo puede seguir enviando. Repita «volver» después de resolverlos"
+    if { con_be && existe "$N_AZUL"; } || { con_bo && existe "$P_AZUL"; }; then
+      titulo "1. Drenar el definitivo con la web en la versión de paso"
+      exigir_verde_solo_encola_regalos
+      ! con_be || revivir "$NV"
+      revivir "$PV"
+      ! con_be || esperar_puerto "$VERDE_BE" /healthz 60 || parar "la versión de paso no responde"
+      esperar_puerto "$VERDE_BO" /login 60 || parar "el panel de paso no responde"
+      if [ "$(puertos_actuales)" = "${v[*]}" ]; then
+        nginx_en "${v[*]}" || parar "no se confirma que el tráfico esté en la versión de paso"
+      else
+        conmutar "${v[@]}" || parar "no se pudo pasar el tráfico a la versión de paso"
       fi
-      matar "$N"
-      [ "$(estado_de "$N")" = exited ] || parar "el ejecutor definitivo no está parado"
+      guardar T_CAMBIO "$(hora_base)"
+      drenar_seguro "$PUERTO_BO" "panel definitivo" "$ESPERA_PANEL_VIEJO"
+      if con_be; then
+        case $(estado_de "$N") in
+          no-existe) ;;
+          *) [ "$(imagen_de "$N")" = "$(dk image inspect "$IMG_BE:$SUFIJO" --format '{{.Id}}')" ] || parar "no se puede acreditar qué backend definitivo está en los puertos de siempre" ;;
+        esac
+        quitar_definitiva volver
+      fi
     fi
-    guardar ETAPA verde-solo
+    # Desde aquí el definitivo ya no puede producir acuses. Verde solo encola,
+    # también si se interrumpe la vuelta entre el renombrado y el arranque.
+    guardar ETAPA reponiendo
   fi
 
-  titulo "2. Volver a la versión anterior"
-  ! con_be || regalos_admiten_volver ||
-    parar "no se arranca la versión anterior: volver podría repetir envíos de regalos. Mantenga la web de paso y reanude la versión compatible con «publicar»"
-  ! con_be || quitar_definitiva
-  ! con_be || reponer "$N" "$N_AZUL"
-  ! con_bo || reponer "$P" "$P_AZUL"
-  if con_be && [ "$(estado_de "$N")" != running ] && [ "$(estado_de "$N")" != paused ]; then
-    esperar_sin_trabajo AL_ARRANCAR 180 || parar "hay mensajes a medias. La web sigue en la versión de paso. Repita «volver»"
+  if [ "$ETAPA" = reponiendo ]; then
+    titulo "2. Volver a la versión anterior"
+    ! con_be || reponer "$N" "$N_AZUL"
+    ! con_bo || reponer "$P" "$P_AZUL"
+    if con_be && [ "$(estado_de "$N")" != running ] && [ "$(estado_de "$N")" != paused ]; then
+      esperar_sin_trabajo AL_ARRANCAR 180 || parar "hay mensajes a medias. La web sigue en la versión de paso. Repita «volver»"
+    fi
+    ! con_be || revivir "$N"
+    revivir "$P"
+    esperar_puerto "$PUERTO_BE" /healthz 60 && [ "$(local_de "$PUERTO_BE" /reservas)" = 200 ] || parar "la web anterior no responde"
+    esperar_puerto "$PUERTO_BO" /login 60 || parar "el panel anterior no responde"
+    if [ "$(puertos_actuales)" = "$PUERTO_BE $PUERTO_BO" ]; then
+      nginx_en "$PUERTO_BE $PUERTO_BO" || parar "no se confirma la vuelta a la versión anterior"
+    else
+      conmutar "$PUERTO_BE" "$PUERTO_BO" || parar "no se pudo confirmar la vuelta a la versión anterior"
+    fi
+    guardar T_CAMBIO "$(hora_base)"
+    ! con_be || dk tag "$IMG_BE:$TAG" "$IMG_BE:privileged"
+    ! con_bo || dk tag "$IMG_BO:$TAG" "$IMG_BO:privileged"
+    guardar ETAPA limpiando-vuelta
   fi
-  ! con_be || regalos_admiten_volver || parar "no se arranca el ejecutor anterior mientras haya envíos de regalos con acuses"
-  ! con_be || revivir "$N"
-  revivir "$P"
-  esperar_puerto "$PUERTO_BE" /healthz 60 && [ "$(local_de "$PUERTO_BE" /reservas)" = 200 ] || parar "la web anterior no responde. La versión de paso sigue en marcha"
-  esperar_puerto "$PUERTO_BO" /login 60 || parar "el panel anterior no responde. La versión de paso sigue en marcha"
-  guardar T_CAMBIO "$(hora_base)"
-  conmutar "$PUERTO_BE" "$PUERTO_BO" || parar "nginx no ha cambiado: la web sigue en la versión de paso"
-  ! con_be || dk tag "$IMG_BE:$TAG" "$IMG_BE:privileged"
-  ! con_bo || dk tag "$IMG_BO:$TAG" "$IMG_BO:privileged"
-  drenar "$VERDE_BO" "panel de paso" "$ESPERA_PANEL_VIEJO"
+  nginx_en "$PUERTO_BE $PUERTO_BO" || parar "no se para la versión de paso sin confirmar el destino del tráfico"
+  drenar_seguro "$VERDE_BO" "panel de paso" "$ESPERA_PANEL_VIEJO"
   if con_be; then
-    drenar_web "$VERDE_BE" "web de paso"
+    drenar_seguro "$VERDE_BE" "web de paso" "$ESPERA_WEB_VIEJA"
     sleep "$MARGEN_TAREAS"
     esperar_bot 180 || parar "el bot aún contesta mensajes en la versión de paso. La web ya está en la anterior. Repita «volver»"
   fi

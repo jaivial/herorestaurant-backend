@@ -150,7 +150,10 @@ func (s *Server) handleGiftCardsCheckout(w http.ResponseWriter, r *http.Request)
 	cancelURL := base + "/tarjetas-regalo/pedido/{CHECKOUT_SESSION_ID}?cancelled=1"
 	if demo {
 		sessionID := "demo_" + o.PurchaseToken
-		_ = svc.AttachSession(r.Context(), o.ID, sessionID)
+		if err := svc.AttachSession(r.Context(), o.ID, sessionID); err != nil {
+			giftWriteErr(w, err)
+			return
+		}
 		if err := s.giftFulfill(r.Context(), rid, o.ID, "demo"); err != nil {
 			giftWriteErr(w, err)
 			return
@@ -180,7 +183,10 @@ func (s *Server) handleGiftCardsCheckout(w http.ResponseWriter, r *http.Request)
 		httpx.WriteJSON(w, http.StatusFailedDependency, map[string]any{"success": false, "message": "No se pudo abrir el pago con tarjeta"})
 		return
 	}
-	_ = svc.AttachSession(r.Context(), o.ID, sess.ID)
+	if err := svc.AttachSession(r.Context(), o.ID, sess.ID); err != nil {
+		giftWriteErr(w, err)
+		return
+	}
 	log.Printf("[gift_cards_v1] checkout_created restaurant=%d order=%d session=%s", rid, o.ID, sess.ID)
 	httpx.WriteJSON(w, http.StatusOK, map[string]any{"success": true, "checkoutUrl": sess.URL, "sessionId": sess.ID})
 }
@@ -188,7 +194,7 @@ func (s *Server) handleGiftCardsCheckout(w http.ResponseWriter, r *http.Request)
 // giftVerifySession re-reads a Checkout Session on the connected account and
 // fulfills when paid. Shared by webhook and the polling status endpoint.
 func (s *Server) giftVerifySession(ctx context.Context, rid int, o *giftcards.Order) error {
-	if o.Status != "pending" || o.StripeSessionID == "" || strings.HasPrefix(o.StripeSessionID, "demo_") {
+	if (o.Status != "pending" && o.Status != "failed") || o.StripeSessionID == "" || strings.HasPrefix(o.StripeSessionID, "demo_") {
 		return nil
 	}
 	accountID, _, ok := s.giftConnect(ctx, rid)
@@ -220,7 +226,7 @@ func (s *Server) handleGiftCardsOrderStatus(w http.ResponseWriter, r *http.Reque
 		giftWriteErr(w, err)
 		return
 	}
-	if o.Status == "pending" {
+	if o.Status == "pending" || o.Status == "failed" {
 		if err := s.giftVerifySession(r.Context(), rid, o); err != nil {
 			log.Printf("[gift_cards_v1] verify order=%d: %v", o.ID, err)
 		}
