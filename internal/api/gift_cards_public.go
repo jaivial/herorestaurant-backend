@@ -313,9 +313,9 @@ func (s *Server) handleGiftCardsRecover(w http.ResponseWriter, r *http.Request) 
 	httpx.WriteJSON(w, http.StatusOK, map[string]any{"success": true})
 }
 
-// giftHandleStripeEvent is called from the Connect webhook (signature already
-// verified, event de-duplicated). Returns true when the event was a gift one.
-func (s *Server) giftHandleStripeEvent(ctx context.Context, ev *integrations.Event) bool {
+// giftHandleStripeEvent reports whether the Connect event belongs to gifts.
+// A failed payment confirmation must keep the webhook eligible for retry.
+func (s *Server) giftHandleStripeEvent(ctx context.Context, ev *integrations.Event) (bool, error) {
 	var obj struct {
 		ID            string            `json:"id"`
 		Metadata      map[string]string `json:"metadata"`
@@ -327,7 +327,7 @@ func (s *Server) giftHandleStripeEvent(ctx context.Context, ev *integrations.Eve
 	switch ev.Type {
 	case "checkout.session.completed":
 		if obj.Metadata["gift_order_id"] == "" {
-			return false
+			return false, nil
 		}
 		o, err := svc.OrderBy(ctx, 0, "stripe_session_id", obj.ID)
 		if err == nil {
@@ -336,33 +336,33 @@ func (s *Server) giftHandleStripeEvent(ctx context.Context, ev *integrations.Eve
 		if err != nil {
 			log.Printf("[gift_cards_v1] webhook_complete session=%s: %v", obj.ID, err)
 		}
-		return true
+		return true, err
 	case "payment_intent.payment_failed":
 		if obj.Metadata["gift_order_id"] == "" {
-			return false
+			return false, nil
 		}
 		var id int64
 		fmt.Sscan(obj.Metadata["gift_order_id"], &id)
 		if o, err := svc.OrderBy(ctx, 0, "id", id); err == nil && o.Status == "pending" {
 			_ = svc.SetOrderStatus(ctx, o.ID, "failed", "stripe")
 		}
-		return true
+		return true, nil
 	case "charge.refunded":
 		if obj.PaymentIntent == "" {
-			return false
+			return false, nil
 		}
 		o, err := svc.OrderBy(ctx, 0, "stripe_payment_intent_id", obj.PaymentIntent)
 		if err != nil {
-			return false
+			return false, nil
 		}
 		status := "partially_refunded"
 		if obj.Refunded {
 			status = "refunded"
 		}
 		_ = svc.SetOrderStatus(ctx, o.ID, status, "stripe")
-		return true
+		return true, nil
 	}
-	return false
+	return false, nil
 }
 
 // giftServeQRPNG renders a card QR on the fly: fallback for qr_image_url when

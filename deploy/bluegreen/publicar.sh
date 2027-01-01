@@ -6,9 +6,8 @@
 #   publicar.sh volver    vuelve a la versión anterior, también sin cortes
 #   publicar.sh estado    en qué punto está la última publicación
 #
-# La versión nueva («verde») arranca al lado, solo en 127.0.0.1 y sin envíos automáticos. nginx pasa
-# a ella, se retira la anterior y la definitiva ocupa los puertos de siempre, ya con envíos. Así
-# nunca hay dos procesos enviando WhatsApp. Si se para a mitad, se repite la misma orden y sigue.
+# La versión de paso («verde») solo encola los regalos y no arranca los envíos automáticos.
+# nginx pasa a ella, se retira la anterior y solo entonces la definitiva empieza a enviar.
 # shellcheck disable=SC2015,SC2329 # las órdenes se llaman por su nombre, al final
 . "$(dirname "${BASH_SOURCE[0]}")/comun.sh"
 
@@ -71,6 +70,7 @@ revisar_en_marcha() {
   revisar_contenedor "$N" backend
   revisar_contenedor "$P" backoffice
   if dk inspect "$N" | contenedor activa BO_DISABLE_BACKGROUND_WORKERS; then parar "el backend en marcha no tiene envíos automáticos. Hay que saber por qué antes de publicar"; fi
+  if dk inspect "$N" | contenedor activa NVC_GIFT_CARDS_QUEUE_ONLY; then parar "el backend en marcha solo encola tarjetas, no las envía"; fi
   [ -z "${IMG_PREVIA_BE:-}" ] || [ "$(imagen_de "$N") $(imagen_de "$P")" = "$IMG_PREVIA_BE $IMG_PREVIA_BO" ] || parar "alguien ha cambiado un contenedor durante la publicación"
   exigir_sin_campanas
 }
@@ -188,6 +188,14 @@ descartar_verde() { # texto
   guardar ETAPA ''
   parar "$1. La web sigue como estaba"
 }
+verde_solo_encola_regalos() {
+  dk inspect "$NV" | contenedor activa NVC_GIFT_CARDS_QUEUE_ONLY &&
+    dk logs "$NV" 2>&1 | grep -Fc '[gift_cards_v1] queue only: provider calls disabled' >/dev/null
+}
+exigir_verde_solo_encola_regalos() {
+  ! con_be || verde_solo_encola_regalos ||
+    parar "no se puede acreditar que la versión de paso solo encole tarjetas. No se cambiará el ejecutor"
+}
 levantar_al_lado() {
   local t0 cambios origen=$PUERTO_BE
   titulo "4. Levantar la versión nueva al lado"
@@ -198,13 +206,14 @@ levantar_al_lado() {
     probar_motor
     origen=$VERDE_BE
     t0=$SECONDS
-    cambios=("PORT=$VERDE_BE" NVC_LOOPBACK_ONLY=1 BO_DISABLE_BACKGROUND_WORKERS=1 "BACKOFFICE_INTERNAL_URL=http://127.0.0.1:$VERDE_BO")
+    cambios=("PORT=$VERDE_BE" NVC_LOOPBACK_ONLY=1 BO_DISABLE_BACKGROUND_WORKERS=1 NVC_GIFT_CARDS_QUEUE_ONLY=1 "BACKOFFICE_INTERNAL_URL=http://127.0.0.1:$VERDE_BO")
     crear "$NV" "$N" "$IMG_BE:$SUFIJO" "$OVERRIDES" "${cambios[@]}" || descartar_verde "no se ha podido crear el backend nuevo"
     esperar_puerto "$VERDE_BE" /healthz 60 || descartar_verde "el backend nuevo no arranca"
     decir "el backend nuevo ha arrancado en $((SECONDS - t0)) s"
     [ $((SECONDS - t0)) -le "$ARRANQUE_MAX" ] || descartar_verde "tarda más de $ARRANQUE_MAX s en arrancar: al terminar podría contestar dos veces algún mensaje del bot"
     comprobar_creado "$NV" "$OVERRIDES" "${cambios[@]%%=*}" || descartar_verde "el backend nuevo no tiene la misma configuración"
     dk logs "$NV" 2>&1 | grep -c 'background loops disabled' >/dev/null || descartar_verde "el backend nuevo ha arrancado con los envíos automáticos"
+    verde_solo_encola_regalos || descartar_verde "el backend de paso no acredita que solo encole tarjetas"
     exigir_solo_local "$VERDE_BE" || descartar_verde "el backend nuevo es accesible desde fuera"
   fi
   cambios=("PORT=$VERDE_BO" NVC_LOOPBACK_ONLY=1 "BACKEND_ORIGIN=http://127.0.0.1:$origen")
@@ -221,6 +230,7 @@ cambiar() {
   titulo "5. Pasar los clientes a la versión nueva"
   read -ra v <<<"$(puertos_verdes)"
   revisar_en_marcha
+  exigir_verde_solo_encola_regalos
   ! con_be || misma_web "$VERDE_BE" "$PUERTO_BE" || parar "la versión nueva no responde como la actual. No se ha cambiado nada. Para quitarla: «volver»"
   panel_bien "$VERDE_BO" || parar "el panel nuevo no responde. No se ha cambiado nada. Para quitarlo: «volver»"
   exigir_vigilante
@@ -237,6 +247,7 @@ cambiar() {
 }
 retirar_anterior() {
   titulo "6. Retirar la versión anterior"
+  exigir_verde_solo_encola_regalos
   nginx_en "$(puertos_verdes)" || parar "nginx no apunta a la versión nueva. Ejecute «volver»"
   guardar T_CAMBIO "$(hora_base)"
   ! con_be || revisar_mapa "$VERDE_BE" || parar "faltan páginas en la versión nueva. Ejecute «volver»"
@@ -245,9 +256,9 @@ retirar_anterior() {
   if con_be; then
     # Sin backend nuevo, el panel anterior sigue hasta el paso 7: el backend lo usa para diseñar campañas.
     matar "$P"
-    drenar "$PUERTO_BE" "web anterior" "$ESPERA_WEB_VIEJA"
+    drenar_web "$PUERTO_BE" "web anterior"
     sleep "$MARGEN_TAREAS"
-    congelar_limpio "$N"
+    congelar_limpio "$N" "$PUERTO_BE" legado
     avisar_recordatorios
     revisar_pausas "$T_PRIMERO"
   fi
@@ -267,6 +278,7 @@ deshacer_definitiva() { # texto
 dejar_definitiva() {
   local t0
   titulo "7. La versión definitiva, en los puertos de siempre"
+  exigir_verde_solo_encola_regalos
   nginx_en "$(puertos_verdes)" || parar "nginx no apunta a la versión nueva. Ejecute «volver»"
   exigir_vigilante
   exigir_sin_campanas
@@ -275,16 +287,23 @@ dejar_definitiva() {
   confirmar "Va a arrancar la versión definitiva y a pasar a ella." DEFINITIVA
   if con_be; then
     # Un «volver» cortado, o un reinicio del servidor, deja la anterior en marcha y enviando.
-    existe "$N_AZUL" || ! en_marcha "$N" || congelar_limpio "$N"
-    apartar "$N" "$N_AZUL"
+    if ! existe "$N_AZUL"; then
+      case $(estado_de "$N") in
+        running | paused) congelar_limpio "$N" "$PUERTO_BE" legado ;;
+        exited) ;;
+        *) parar "no se puede confirmar el estado del backend anterior" ;;
+      esac
+      apartar "$N" "$N_AZUL"
+    fi
+    [ "$(estado_de "$N_AZUL")" = exited ] || parar "el ejecutor anterior no está parado"
     quitar_definitiva
     puerto_libre "$PUERTO_BE"
     dk tag "$IMG_BE:$SUFIJO" "$IMG_BE:privileged"
     esperar_sin_trabajo AL_ARRANCAR 240 || parar "hay mensajes a medias y al arrancar se contestarían dos veces. La web no se corta. Repita la misma orden"
     t0=$SECONDS
-    crear "$N" "$N_AZUL" "$IMG_BE:privileged" "$OVERRIDES" NVC_LOOPBACK_ONLY=1 || deshacer_definitiva "no se ha podido crear el backend definitivo"
+    crear "$N" "$N_AZUL" "$IMG_BE:privileged" "$OVERRIDES" NVC_LOOPBACK_ONLY=1 NVC_GIFT_CARDS_QUEUE_ONLY=0 BO_DISABLE_BACKGROUND_WORKERS=0 || deshacer_definitiva "no se ha podido crear el backend definitivo"
     esperar_puerto "$PUERTO_BE" /healthz $((ARRANQUE_MAX - (SECONDS - t0))) || deshacer_definitiva "el backend definitivo no arranca a tiempo"
-    comprobar_creado "$N" "$OVERRIDES" NVC_LOOPBACK_ONLY || deshacer_definitiva "el backend definitivo no tiene la misma configuración"
+    comprobar_creado "$N" "$OVERRIDES" NVC_LOOPBACK_ONLY NVC_GIFT_CARDS_QUEUE_ONLY BO_DISABLE_BACKGROUND_WORKERS || deshacer_definitiva "el backend definitivo no tiene la misma configuración"
     exigir_solo_local "$PUERTO_BE" || deshacer_definitiva "el backend definitivo es accesible desde fuera"
   fi
   if con_bo; then
@@ -367,6 +386,7 @@ cerrar() {
   nginx_en "$PUERTO_BE $PUERTO_BO" || parar "nginx no apunta a los puertos de siempre, o la web no responde bien"
   ! con_be || esperar_bot 60 || parar "el bot aún contesta mensajes en la versión de paso. Repita dentro de un minuto"
   confirmar "Va a parar la versión de paso. La web no se corta." CERRAR
+  ! con_be || drenar_web "$VERDE_BE" "web de paso"
   matar "$PV"
   ! con_be || matar "$NV"
   nginx_responde || parar "la web no responde bien. Ejecute «volver»"
@@ -396,7 +416,10 @@ volver() {
   abrir_vigilante
   confirmar "Va a volver a la versión anterior. Las reservas y los cambios en la base se conservan." VOLVER
 
+  exigir_verde_solo_encola_regalos
   if [[ $ETAPA =~ ^(cambiando-final|final|cerrado)$ ]]; then
+    ! con_be || regalos_admiten_volver ||
+      parar "volver podría repetir envíos de regalos. Deje al backend compatible resolverlos y repita «volver»"
     titulo "1. Pasar a la versión de paso para dejar libres los puertos"
     [ "$(imagen_de "$P")" = "$(dk image inspect "$(imagen_panel)" --format '{{.Id}}')" ] || parar "el panel en marcha no es el de esta publicación"
     ! con_be || [ "$(imagen_de "$N")" = "$(dk image inspect "$IMG_BE:$SUFIJO" --format '{{.Id}}')" ] || parar "el backend en marcha no es el de esta publicación"
@@ -412,20 +435,27 @@ volver() {
     drenar "$PUERTO_BO" "panel definitivo" "$ESPERA_PANEL_VIEJO"
     matar "$P"
     if con_be; then
-      drenar "$PUERTO_BE" "web definitiva" "$ESPERA_WEB_VIEJA"
-      congelar_limpio "$N"
+      congelar_limpio "$N" "$PUERTO_BE" reserva
+      if ! regalos_admiten_volver; then
+        descongelar "$N"
+        parar "volver podría repetir envíos de regalos. La web sigue en la de paso y el definitivo puede seguir enviando. Repita «volver» después de resolverlos"
+      fi
       matar "$N"
+      [ "$(estado_de "$N")" = exited ] || parar "el ejecutor definitivo no está parado"
     fi
     guardar ETAPA verde-solo
   fi
 
   titulo "2. Volver a la versión anterior"
+  ! con_be || regalos_admiten_volver ||
+    parar "no se arranca la versión anterior: volver podría repetir envíos de regalos. Mantenga la web de paso y reanude la versión compatible con «publicar»"
   ! con_be || quitar_definitiva
   ! con_be || reponer "$N" "$N_AZUL"
   ! con_bo || reponer "$P" "$P_AZUL"
   if con_be && [ "$(estado_de "$N")" != running ] && [ "$(estado_de "$N")" != paused ]; then
     esperar_sin_trabajo AL_ARRANCAR 180 || parar "hay mensajes a medias. La web sigue en la versión de paso. Repita «volver»"
   fi
+  ! con_be || regalos_admiten_volver || parar "no se arranca el ejecutor anterior mientras haya envíos de regalos con acuses"
   ! con_be || revivir "$N"
   revivir "$P"
   esperar_puerto "$PUERTO_BE" /healthz 60 && [ "$(local_de "$PUERTO_BE" /reservas)" = 200 ] || parar "la web anterior no responde. La versión de paso sigue en marcha"
@@ -436,7 +466,7 @@ volver() {
   ! con_bo || dk tag "$IMG_BO:$TAG" "$IMG_BO:privileged"
   drenar "$VERDE_BO" "panel de paso" "$ESPERA_PANEL_VIEJO"
   if con_be; then
-    drenar "$VERDE_BE" "web de paso" "$ESPERA_WEB_VIEJA"
+    drenar_web "$VERDE_BE" "web de paso"
     sleep "$MARGEN_TAREAS"
     esperar_bot 180 || parar "el bot aún contesta mensajes en la versión de paso. La web ya está en la anterior. Repita «volver»"
   fi

@@ -200,8 +200,7 @@ copiar_base() {
   decir "$fichero ($(du -h "$fichero" | cut -f1), $tablas tablas), leída entera"
 }
 
-# --- envíos a medias -----------------------------------------------------------------------
-# Sin corte, un pago a medias no estorba: cualquiera de las dos versiones lo completa.
+# --- envíos a medias ----------------------------------------------------------------------
 exigir_sin_campanas() {
   local n
   n=$(sql "SELECT count(*) FROM campaigns WHERE status='sending'")
@@ -220,24 +219,29 @@ avisar_recordatorios() {
 # dejaría la publicación parada. Lo contesta el siguiente backend con envíos al arrancar.
 DE_ANTES() { echo "created_at <= '$T_CAMBIO+00'"; }
 AL_ARRANCAR() { echo "created_at < now() - interval '$((15 - ARRANQUE_MAX - 1)) seconds'"; }
-a_medias() { # DE_ANTES | AL_ARRANCAR
-  # Una compra recién pagada la envía quien cobró. Las demás esperan al primer backend con envíos.
-  # Una tarjeta regalo enviándose está reservada: 'pending' con next_attempt_at en el futuro (un
-  # reintento en espera es 'retrying'). Nadie más la toma, así que solo estorba para congelar.
-  # Estas tablas guardan la hora de Madrid.
-  local madrid="(now() AT TIME ZONE 'Europe/Madrid')" regalos
-  regalos="d.status='pending' OR d.next_attempt_at <= $madrid"
-  [ "$1" = DE_ANTES ] || regalos="d.next_attempt_at <= $madrid AND o.paid_at > $madrid - interval '3 minutes'"
+a_medias() { # DE_ANTES | AL_ARRANCAR, [legado | reserva]
+  local regalos=0
+  # Arrancar al único ejecutor no tiene que esperar a los pagos que dejó en cola
+  # la versión de paso. Al retirar al legado, cualquier trabajo vencido pudo
+  # enviarse ya sin reserva; al retirar al nuevo, solo el pending con intentos.
+  if [ "$1" = DE_ANTES ]; then
+    case $2 in
+      legado) regalos="(SELECT count(*) FROM gift_card_deliveries WHERE status='pending'
+        OR (status='retrying' AND next_attempt_at <= (now() AT TIME ZONE 'Europe/Madrid')))" ;;
+      reserva) regalos="(SELECT count(*) FROM gift_card_deliveries WHERE status='pending' AND attempts > 0)" ;;
+      *) return 1 ;;
+    esac
+  fi
   sql "SELECT (SELECT count(*) FROM message_deliveries WHERE status='pending' AND locked_at > now() - interval '5 minutes')
     + (SELECT count(*) FROM bot_inbound_queue WHERE state IN ('pending','running') AND created_at > now() - interval '10 minutes' AND $("$1"))
-    + (SELECT count(*) FROM gift_card_deliveries d JOIN gift_card_orders o ON o.id=d.order_id WHERE d.status IN ('pending','retrying') AND ($regalos))
+    + $regalos
     + (SELECT count(*) FROM campaigns WHERE status='sending')
     + (SELECT count(*) FROM booking_reminder_deliveries WHERE status='pending' AND created_at > now() - interval '5 minutes')"
 }
-esperar_sin_trabajo() { # DE_ANTES|AL_ARRANCAR segundos
+esperar_sin_trabajo() { # DE_ANTES|AL_ARRANCAR segundos [legado | reserva]
   local fin=$((SECONDS + $2)) n
   while :; do
-    n=$(a_medias "$1")
+    n=$(a_medias "$1" "${3:-}") && [[ $n =~ ^[0-9]+$ ]] || return 1
     [ "$n" != 0 ] || return 0
     [ "$SECONDS" -lt "$fin" ] || return 1
     sleep 0.2
@@ -251,40 +255,63 @@ esperar_bot() { # segundos
     sleep 1
   done
 }
-conexiones() { ss -tnH state established dst "127.0.0.1:$1" | wc -l; }
-drenar() { # puerto nombre segundos
+conexiones() { ss -tnH state established "( sport = :$1 )" | wc -l; }
+drenar() { # puerto nombre segundos [estricto]
   local fin=$((SECONDS + $3)) n
   decir "esperando a que terminen las peticiones de $2 (puerto $1)"
   while :; do
-    n=$(conexiones "$1")
+    n=$(conexiones "$1") && [[ $n =~ ^[0-9]+$ ]] || return 1
     [ "$n" != 0 ] || { decir "$2: sin conexiones"; return 0; }
     [ "$SECONDS" -lt "$fin" ] || break
     sleep 1
   done
+  [ "${4:-}" != estricto ] || return 1
   decir "$2: quedan $n conexiones tras $3 s. Son pantallas del panel o chats abiertos: se reconectan solos."
 }
-# Congela y mira la base: si el corte ha caído en mitad de un envío, lo suelta y lo repite. Se puede
-# repetir si se cortó con el contenedor ya congelado o parado.
-congelar_limpio() { # contenedor
-  local i
+drenar_web() {
+  drenar "$1" "$2" "$ESPERA_WEB_VIEJA" estricto ||
+    parar "no se puede confirmar que $2 haya terminado de atender HTTP; sigue en marcha. Repita cuando se cierren las conexiones"
+}
+# Tras congelar, repetir las dos comprobaciones: no cortar un pago ni un
+# envío iniciado entre el drenado y la pausa.
+congelar_limpio() { # contenedor puerto legado|reserva
+  local i n c
   descongelar "$1"
   [ "$(estado_de "$1")" != exited ] || { decir "$1 ya estaba parado"; return 0; }
   for ((i = 0; i < 30; i++)); do
-    esperar_sin_trabajo DE_ANTES 300 || break
+    esperar_sin_trabajo DE_ANTES 300 "$3" || break
+    drenar_web "$2" "$1"
     congelar "$1"
-    [ "$(a_medias DE_ANTES)" != 0 ] || { decir "$1 congelado, sin envíos a medias"; return 0; }
+    if n=$(a_medias DE_ANTES "$3") && c=$(conexiones "$2") && [ "$n" = 0 ] && [ "$c" = 0 ]; then
+      decir "$1 congelado, sin pagos HTTP ni envíos a medias"
+      return 0
+    fi
     descongelar "$1"
     sleep 2
   done
   descongelar "$1"
   parar "$1 no termina sus envíos. La web no se corta. Repita la misma orden enseguida"
 }
-# Quita un backend definitivo a medias. Si llegó a arrancar, podía estar enviando: no se corta a
-# mitad de un mensaje.
+# Los acuses son por ID de entrega, no por pedido: un reenvío explícito es
+# otro trabajo. El legado ignora estos acuses aunque el trabajo aún no venza.
+regalos_admiten_volver() {
+  local n
+  n=$(sql "SELECT count(*) FROM gift_card_deliveries d
+    WHERE d.status IN ('pending','retrying') AND EXISTS (
+      SELECT 1 FROM gift_card_events e WHERE e.order_id=d.order_id AND e.type='delivery_step'
+        AND split_part(e.actor, ':', 1)=d.id::text
+    )") && [[ $n =~ ^[0-9]+$ ]] || { decir "no se pudo comprobar si quedan envíos de regalos con acuses"; return 1; }
+  [ "$n" = 0 ] || { decir "$n envío(s) de regalos sin finalizar tienen acuses, incluidos los reintentos futuros"; return 1; }
+}
+# Un definitivo enfermo también puede estar enviando. No usar healthz para
+# decidir si se puede retirarlo.
 quitar_definitiva() {
   existe "$N_AZUL" || return 0
-  descongelar "$N"
-  ! esperar_puerto "$PUERTO_BE" /healthz 0 || congelar_limpio "$N"
+  case $(estado_de "$N") in
+    running | paused) congelar_limpio "$N" "$PUERTO_BE" reserva; matar "$N" ;;
+    exited | created | no-existe) ;;
+    *) parar "no se puede confirmar que el backend definitivo esté parado" ;;
+  esac
   descartar "$N"
 }
 # El bot calla dos horas si cree que ha escrito una persona. Un mensaje automático que sale por una

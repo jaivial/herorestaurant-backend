@@ -33,6 +33,7 @@ type Server struct {
 	db                    *sql.DB
 	cfg                   config.Config
 	tenantCache           tenantDomainCache
+	giftCardsQueueOnly    bool
 	fichajeHub            *boFichajeHub
 	stripeConnectHub      *boFichajeHub // stripe_connect_multitenant_v1.ws
 	globalHub             *boFichajeHub // global_socket_v1: /admin/ws
@@ -102,9 +103,11 @@ func NewServer(db *sql.DB, cfg config.Config) *Server {
 	if aiConcurrency <= 0 {
 		aiConcurrency = 1
 	}
+	queueOnly := strings.TrimSpace(os.Getenv("NVC_GIFT_CARDS_QUEUE_ONLY"))
 	s := &Server{
 		db:                    db,
 		cfg:                   cfg,
+		giftCardsQueueOnly:    queueOnly != "" && queueOnly != "0",
 		fichajeHub:            newBOFichajeHub(),
 		stripeConnectHub:      newBOFichajeHub(),
 		globalHub:             newBOFichajeHub(),
@@ -137,6 +140,9 @@ func NewServer(db *sql.DB, cfg config.Config) *Server {
 	s.instatic = newInstaticManager(db, cfg)
 	s.instatic.StartSupervisor()
 	s.siteBuilderHub = newSiteBuilderWSHub()
+	if s.giftCardsQueueOnly {
+		log.Print("[gift_cards_v1] queue only: provider calls disabled")
+	}
 	// bo_dev_workers_gate_v1: a dev clone serving a copied production-like DB
 	// (e.g. an offline desktop migration) must not start background workers:
 	// they write audit/failure rows and can attempt external sends against
@@ -152,7 +158,9 @@ func NewServer(db *sql.DB, cfg config.Config) *Server {
 		go s.runPreShiftReminderLoop(context.Background())
 		go s.runStockDigestLoop(context.Background())
 		go s.runBookingReminderLoop(context.Background())
-		go s.runGiftCardDeliveryLoop(context.Background()) // gift_cards_v1
+		if !s.giftCardsQueueOnly {
+			go s.runGiftCardDeliveryLoop(context.Background())
+		}
 		go s.runWhatsAppOutboxLoop(context.Background())
 		go s.runWhatsAppWatchdogLoop(context.Background()) // wa_connection_watchdog_v1
 		go s.runBotPipelineDemoLoop(context.Background())  // wa_bot_dspy_compiled_v4
