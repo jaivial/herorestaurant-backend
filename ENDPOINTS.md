@@ -4,6 +4,12 @@ The Go server mounts the API router under `/api/*` (primary).
 
 For migration compatibility, a set of legacy endpoints are also exposed at the root path without the `/api` prefix (see `backend/cmd/server/main.go`). This is limited to legacy-style endpoints (mostly `*.php` and legacy backend folders) to avoid colliding with SPA routes like `/vinos`.
 
+## Public group menus (`/api/public/group-menus`)
+
+- `GET /snapshot` → `{"menus":[...]}` (`[]` when empty). Each item is the `menu` object from `GET /api/menus/{menuID}`. Includes only the host restaurant's published, active, publicly visible `closed_group` (2) and `a_la_carte_group` (4) menus. Responses are not cached.
+- `GET /events` → `text/event-stream`. Refetch `/snapshot` on `invalidate` (`data: {}`) without merging with old items: a removed or hidden menu is absent. Each connection and reconnection receives an initial invalidation once a successful read is available; there is no event history to replay. While streams are open, each instance checks the public view once per restaurant every 5 seconds, including changes from other backend instances sharing that database. A read failure never publishes a partial snapshot: `/snapshot` returns HTTP 500 and the stream invalidates on recovery.
+- Keep the stream uncompressed and unbuffered. It flushes `X-Accel-Buffering: no`, `Cache-Control: no-store, no-transform`, and a comment heartbeat every 15 seconds. The versioned `deploy/nginx/alqueriavillacarmen.conf` honors that upstream header and uses HTTP/1.1 upstream with `proxy_read_timeout 300s`; any intervening CDN must likewise pass the stream through without buffering or caching.
+
 ## Auth (Admin)
 
 Admin endpoints are protected by `ADMIN_TOKEN`:
@@ -3623,7 +3629,7 @@ QR: codifica `{PUBLIC_BASE_URL del restaurante}/gc/v/{qrToken}`. Página de comp
 Tools Forky: gift_cards_products, gift_cards_search_orders, gift_cards_card, gift_cards_stats, gift_cards_holidays, gift_cards_redeem*, gift_cards_resend*, gift_cards_void_order* (*con token de confirmación).
 
 ### Envíos
-`gift_card_deliveries` (email siempre; WhatsApp si hay teléfono). Worker cada minuto, backoff exponencial (1,2,4,8 min), `failed` tras 5 intentos. Email vía proveedor del restaurante (PDF adjunto); WhatsApp vía gateway del bot (texto + PNG + PDF). Assets en BunnyCDN del restaurante: `gift-cards/{purchaseToken}/qr-{code}.png|tarjetas.png|recibo.pdf`.
+`gift_card_deliveries` (email siempre; WhatsApp si hay teléfono). Worker cada minuto, backoff exponencial (1,2,4,8 min), `failed` tras 5 intentos. Cada envío se reserva en la base antes de mandarlo (`pending` con `next_attempt_at` a 5 min): solo lo manda quien lo reserva y, si muere, se retoma al vencer. Un reintento no repite los mensajes ya aceptados (`gift_card_events`, tipo `delivery_step`). Email vía proveedor del restaurante (PDF adjunto); WhatsApp vía gateway del bot (texto + PNG + PDF). Assets en BunnyCDN del restaurante: `gift-cards/{purchaseToken}/qr-{code}.png|tarjetas.png|recibo.pdf`.
 
 ### Cambios ronda de integración (gift_cards_v1.r2)
 - Stripe: success_url `{base}/tarjetas-regalo/pedido/{CHECKOUT_SESSION_ID}`, cancel_url `{base}/tarjetas-regalo/pedido/{CHECKOUT_SESSION_ID}?cancelled=1`.

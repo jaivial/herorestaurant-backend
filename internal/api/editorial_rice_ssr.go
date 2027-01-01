@@ -159,7 +159,7 @@ func (s *Server) loadEditorialRiceMenus(ctx context.Context) ([]publicMenuItem, 
 	for _, id := range ids {
 		capture := &publicMenuCapture{header: http.Header{}, status: http.StatusOK}
 		req, _ := http.NewRequestWithContext(ctx, http.MethodGet, fmt.Sprintf("/api/menus/%d", id), nil)
-		s.handleFullPublicMenuByID(capture, req, 1, id)
+		s.handlePublicMenuByID(capture, req, 1, strconv.FormatInt(id, 10))
 		if capture.status != http.StatusOK {
 			if capture.status == http.StatusNotFound {
 				continue

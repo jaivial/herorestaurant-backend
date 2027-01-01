@@ -152,7 +152,7 @@ func (s *Service) OrderDetail(ctx context.Context, rid int, orderID int64) ([]De
 		payload = "e.payload::text"
 	}
 	rows, err = s.DB.QueryContext(ctx, s.q(`SELECT e.id, e.gift_card_id, e.type, e.actor, COALESCE(`+payload+`,'{}'), e.created_at FROM gift_card_events e
-		WHERE e.order_id = ? OR e.gift_card_id IN (SELECT id FROM gift_cards WHERE order_id = ? AND restaurant_id = ?) ORDER BY e.id`), orderID, orderID, rid)
+		WHERE (e.order_id = ? OR e.gift_card_id IN (SELECT id FROM gift_cards WHERE order_id = ? AND restaurant_id = ?)) AND e.type <> 'delivery_step' ORDER BY e.id`), orderID, orderID, rid)
 	if err != nil {
 		return dels, nil, err
 	}

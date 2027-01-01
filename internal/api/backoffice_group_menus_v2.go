@@ -356,17 +356,23 @@ func (s *Server) ensureBOMenuV2SectionsFromSnapshot(ctx *http.Request, restauran
 	}
 
 	var (
-		entrantesRaw sql.NullString
-		principRaw   sql.NullString
-		postreRaw    sql.NullString
+		entrantesRaw  sql.NullString
+		principRaw    sql.NullString
+		postreRaw     sql.NullString
+		menuType      sql.NullInt64
+		editorVersion int
 	)
 	if err := s.db.QueryRowContext(ctx.Context(), portableSQL(`
-		SELECT entrantes, principales, postre
+		SELECT entrantes, principales, postre, menu_type, editor_version
 		FROM menus
 		WHERE id = ? AND restaurant_id = ?
 		LIMIT 1
-	`), menuID, restaurantID).Scan(&entrantesRaw, &principRaw, &postreRaw); err != nil {
+	`), menuID, restaurantID).Scan(&entrantesRaw, &principRaw, &postreRaw, &menuType, &editorVersion); err != nil {
 		return err
+	}
+	code := MenuTypeFromAny(menuType)
+	if editorVersion >= 2 && (code == MenuTypeClosedGroup || code == MenuTypeALaCarteGroup) {
+		return nil
 	}
 
 	entrantesList := anySliceToStringList(decodeJSONOrFallback(entrantesRaw.String, []any{}))
@@ -1062,7 +1068,7 @@ func (s *Server) handleBOGroupMenusV2Get(w http.ResponseWriter, r *http.Request)
 			"settings": map[string]any{
 				"included_coffee":          includedCoffeeInt != 0,
 				"beverage":                 decodeJSONOrFallback(beverageRaw.String, map[string]any{"type": "no_incluida", "price_per_person": nil, "has_supplement": false, "supplement_price": nil}),
-				"beverage_options":         s.menuBeverageOptionsPayload(a.ActiveRestaurantID, menuID),
+				"beverage_options":         s.menuBeverageOptionsPayload(r.Context(), a.ActiveRestaurantID, menuID),
 				"comments":                 anySliceToStringList(decodeJSONOrFallback(commentsRaw.String, []any{})),
 				"important_info":           anySliceToStringList(decodeJSONOrFallback(importantInfoRaw.String, []any{})),
 				"min_party_size":           minPartySize,
@@ -1777,7 +1783,22 @@ func (s *Server) handleBOGroupMenusV2DeleteSection(w http.ResponseWriter, r *htt
 
 	logCheckpoint(r, "menu_section_delete_db_started", "section_id", strconv.FormatInt(sectionID, 10))
 
-	res, err := s.db.ExecContext(r.Context(), portableSQL(`
+	ctx := r.Context()
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		httpx.WriteError(w, http.StatusInternalServerError, "Error eliminando seccion")
+		return
+	}
+	defer tx.Rollback()
+	// Mark the structured data authoritative before deleting it. This also
+	// serializes concurrent section deletes on the same group menu.
+	if _, err := tx.ExecContext(ctx, portableSQL(`
+		UPDATE menus SET editor_version = 2 WHERE id = ? AND restaurant_id = ? AND menu_type IN (?, ?)
+	`), menuID, a.ActiveRestaurantID, MenuTypeClosedGroup, MenuTypeALaCarteGroup); err != nil {
+		httpx.WriteError(w, http.StatusInternalServerError, "Error eliminando seccion")
+		return
+	}
+	res, err := tx.ExecContext(ctx, portableSQL(`
 		DELETE FROM group_menu_sections_v2 WHERE id = ? AND menu_id = ? AND restaurant_id = ?
 	`), sectionID, menuID, a.ActiveRestaurantID)
 	if err != nil {
@@ -1789,6 +1810,11 @@ func (s *Server) handleBOGroupMenusV2DeleteSection(w http.ResponseWriter, r *htt
 	if affected == 0 {
 		logCheckpoint(r, "menu_section_delete_not_found", "section_id", strconv.FormatInt(sectionID, 10))
 		httpx.WriteJSON(w, http.StatusOK, map[string]any{"success": false, "message": "Section not found"})
+		return
+	}
+
+	if err := tx.Commit(); err != nil {
+		httpx.WriteError(w, http.StatusInternalServerError, "Error eliminando seccion")
 		return
 	}
 

@@ -300,7 +300,7 @@ func (s *Server) handleBOGroupMenusV2AIWS(w http.ResponseWriter, r *http.Request
 		s.logBOGroupMenuV2AITrace("ws hello tracker load error restaurant=%d menu=%d err=%v", a.ActiveRestaurantID, menuID, trackerErr)
 	}
 	menuPreview, menuPreviewErr := s.loadBOMenuV2MenuPreviewTracker(r.Context(), a.ActiveRestaurantID, menuID)
-	beverageOptions, beverageErr := s.loadMenuBeverageOptions(a.ActiveRestaurantID, menuID)
+	beverageOptions, beverageErr := s.loadMenuBeverageOptions(r.Context(), a.ActiveRestaurantID, menuID)
 	menuSlider, sliderErr := s.loadBOMenuV2SliderTracker(r.Context(), a.ActiveRestaurantID, menuID)
 
 	helloPayload := buildBOGroupMenuV2WSHelloPayload(

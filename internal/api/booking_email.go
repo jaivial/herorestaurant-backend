@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"log"
 	"mime/quotedprintable"
+	"net"
 	"net/mail"
 	"net/smtp"
 	"strconv"
@@ -126,23 +127,33 @@ func smtpDeliver(ctx context.Context, host string, port int, username, password,
 	addr := host + ":" + strconv.Itoa(port)
 	auth := smtp.PlainAuth("", username, password, host)
 	tlsConfig := &tls.Config{ServerName: host}
+	// Bounds a server that stops answering: a gift card send has to end before
+	// its claim expires (giftcards.claimEnd) or another worker would repeat it.
+	dialer := &net.Dialer{Deadline: time.Now().Add(3 * time.Minute)}
 
 	var conn *smtp.Client
 	var err error
 	switch strings.ToLower(strings.TrimSpace(encryption)) {
 	case "ssl":
-		tconn, derr := tls.Dial("tcp", addr, tlsConfig)
+		tconn, derr := tls.DialWithDialer(dialer, "tcp", addr, tlsConfig)
 		if derr != nil {
 			return fmt.Errorf("SMTP TLS Dial: %v", derr)
 		}
+		_ = tconn.SetDeadline(dialer.Deadline)
 		conn, err = smtp.NewClient(tconn, host)
 		if err != nil {
 			tconn.Close()
 			return fmt.Errorf("SMTP NewClient: %v", err)
 		}
 	default:
-		conn, err = smtp.Dial(addr)
+		nconn, derr := dialer.Dial("tcp", addr)
+		if derr != nil {
+			return fmt.Errorf("SMTP Dial: %v", derr)
+		}
+		_ = nconn.SetDeadline(dialer.Deadline)
+		conn, err = smtp.NewClient(nconn, host)
 		if err != nil {
+			nconn.Close()
 			return fmt.Errorf("SMTP Dial: %v", err)
 		}
 		if strings.ToLower(strings.TrimSpace(encryption)) != "none" {
@@ -173,7 +184,9 @@ func smtpDeliver(ctx context.Context, host string, port int, username, password,
 	if err := wc.Close(); err != nil {
 		return fmt.Errorf("SMTP Close: %v", err)
 	}
-	return conn.Quit()
+	// Already accepted: a failed goodbye must not make the caller send it again.
+	_ = conn.Quit()
+	return nil
 }
 
 func mimeEncodeSubject(s string) string {
