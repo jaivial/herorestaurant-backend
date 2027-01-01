@@ -58,7 +58,7 @@ Ninguno bloquea la ejecución; se aceptan explícitamente con la variable. Los 7
   - network host, restart unless-stopped, entrypoint `/app/backend`, puerto 8080;
   - lee `DB_HOST/DB_PORT/DB_NAME/DB_USER/DB_PASSWORD`;
   - volumen `newvillacarmen-prod_whatsapp-bot-context` en `/var/lib/herorestaurant` (SQLite del bot).
-- **bot-pipeline:** proyecto compose `newvillacarmen-prod` (`/var/www/newvillacarmen/backend/deploy/docker-compose.prod.yml`). Despliegue con `release-backend-prod.sh` y `release-backoffice-prod.sh`, en el mismo directorio.
+- **bot-pipeline:** proyecto compose `newvillacarmen-prod` (`/var/www/newvillacarmen/backend/deploy/docker-compose.prod.yml`). El backend y el backoffice se publican con `deploy/release-*-prod.sh` (ver `deploy/DEPLOY-PROD.md`).
 - **nginx:** alqueriavillacarmen.com y backoffice.alqueriavillacarmen.com → 127.0.0.1:8080 (y 3011).
 - **Backups:** `/var/www/newvillacarmen/backups`, con mysqldump del **host**.
 
