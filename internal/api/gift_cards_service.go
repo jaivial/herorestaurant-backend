@@ -266,7 +266,7 @@ func (s *Server) giftEnsureAssets(ctx context.Context, rid int, o *giftcards.Ord
 // giftDispatcher implements giftcards.Dispatcher with booking_email + WhatsApp.
 type giftDispatcher struct{ s *Server }
 
-func (d giftDispatcher) Deliver(ctx context.Context, rid int, channel string, o *giftcards.Order) error {
+func (d giftDispatcher) Deliver(ctx context.Context, rid int, channel string, o *giftcards.Order, step giftcards.DeliveryStep) error {
 	pdf, _, err := d.s.giftEnsureAssets(ctx, rid, o)
 	if err != nil {
 		return err
@@ -274,12 +274,12 @@ func (d giftDispatcher) Deliver(ctx context.Context, rid int, channel string, o 
 	link := d.s.giftBaseURL(ctx, rid) + "/tarjetas-regalo/t/" + o.PurchaseToken
 	brand := restaurantBrandNameOrDefault(ctx, d.s, rid)
 	if channel == "whatsapp" {
-		return d.s.giftSendWhatsApp(ctx, rid, o, brand, link)
+		return d.s.giftSendWhatsApp(ctx, rid, o, brand, link, step)
 	}
-	return d.s.giftSendEmail(ctx, rid, o, brand, link, pdf)
+	return d.s.giftSendEmail(ctx, rid, o, brand, link, pdf, step)
 }
 
-func (s *Server) giftSendEmail(ctx context.Context, rid int, o *giftcards.Order, brand, link string, pdf []byte) error {
+func (s *Server) giftSendEmail(ctx context.Context, rid int, o *giftcards.Order, brand, link string, pdf []byte, step giftcards.DeliveryStep) error {
 	cfg, err := resolveSMTPConfigForRestaurant(ctx, s, rid)
 	if err != nil || cfg.ID == 0 || !cfg.IsActive {
 		return fmt.Errorf("email no configurado")
@@ -311,7 +311,9 @@ func (s *Server) giftSendEmail(ctx context.Context, rid int, o *giftcards.Order,
 		return html + "<p><a href=\"" + htmlEscape(link) + "\">Ver mis tarjetas y códigos QR</a></p><p>Adjuntamos el recibo en PDF.</p>"
 	}
 	subject := "Tus tarjetas regalo - " + brand
-	if err := sendViaConfigWithAttachments(ctx, cfg, fromName, fromAddr, o.BuyerEmail, subject, body(o.BuyerName), att); err != nil {
+	if err := step("email_buyer", func() error {
+		return sendViaConfigWithAttachments(ctx, cfg, fromName, fromAddr, o.BuyerEmail, subject, body(o.BuyerName), att)
+	}); err != nil {
 		return err
 	}
 	if o.SendToRecipient && o.RecipientEmail != "" {
@@ -319,12 +321,14 @@ func (s *Server) giftSendEmail(ctx context.Context, rid int, o *giftcards.Order,
 		if from == "" {
 			from = o.BuyerName
 		}
-		return sendViaConfigWithAttachments(ctx, cfg, fromName, fromAddr, o.RecipientEmail, from+" te regala una experiencia en "+brand, body(o.RecipientName), att)
+		return step("email_recipient", func() error {
+			return sendViaConfigWithAttachments(ctx, cfg, fromName, fromAddr, o.RecipientEmail, from+" te regala una experiencia en "+brand, body(o.RecipientName), att)
+		})
 	}
 	return nil
 }
 
-func (s *Server) giftSendWhatsApp(ctx context.Context, rid int, o *giftcards.Order, brand, link string) error {
+func (s *Server) giftSendWhatsApp(ctx context.Context, rid int, o *giftcards.Order, brand, link string, step giftcards.DeliveryStep) error {
 	_, _, to, ok := normalizePhoneParts("", o.BuyerPhone)
 	if !ok || to == "" {
 		return fmt.Errorf("teléfono inválido")
@@ -334,16 +338,20 @@ func (s *Server) giftSendWhatsApp(ctx context.Context, rid int, o *giftcards.Ord
 		return fmt.Errorf("WhatsApp no configurado")
 	}
 	text := fmt.Sprintf("¡Gracias por tu compra en %s! Pedido %s · %d personas.\nTus tarjetas regalo y códigos QR: %s", brand, o.Number, o.PeopleTotal, link)
-	if err := gw.SendText(ctx, to, text); err != nil {
+	if err := step("whatsapp_text", func() error { return gw.SendText(ctx, to, text) }); err != nil {
 		return err
 	}
 	if o.CardsImageURL != "" {
-		if err := gw.SendMedia(ctx, to, waMedia{Kind: "image", URL: o.CardsImageURL, Caption: "Tarjetas regalo " + o.Number}); err != nil {
+		if err := step("whatsapp_image", func() error {
+			return gw.SendMedia(ctx, to, waMedia{Kind: "image", URL: o.CardsImageURL, Caption: "Tarjetas regalo " + o.Number})
+		}); err != nil {
 			return err
 		}
 	}
 	if o.ReceiptPDFURL != "" {
-		return gw.SendMedia(ctx, to, waMedia{Kind: "document", URL: o.ReceiptPDFURL, Filename: "recibo-" + o.Number + ".pdf", Caption: "Recibo"})
+		return step("whatsapp_receipt", func() error {
+			return gw.SendMedia(ctx, to, waMedia{Kind: "document", URL: o.ReceiptPDFURL, Filename: "recibo-" + o.Number + ".pdf", Caption: "Recibo"})
+		})
 	}
 	return nil
 }

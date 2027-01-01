@@ -91,6 +91,12 @@ Los pasos 5 a 7 conviene hacerlos seguidos: entre medias no salen recordatorios 
 terminar). No hay que lanzar campañas ni imágenes con IA hasta el final; con una campaña enviándose,
 no empieza. `REACTIVAR-BOT` aparece si el bot se ha callado por error en algún chat: hay que escribirla.
 
+**Tarjetas regalo.** Al publicar por primera vez la versión que reserva cada envío (PR 846), no hay que
+reenviar tarjetas desde el panel entre `CAMBIAR` y el aviso «congelado, sin envíos a medias» del paso 6:
+la anterior no reserva y podrían llegar dos veces. Una compra pagada en ese rato tiene el mismo riesgo,
+así que conviene elegir una hora tranquila. Lo mismo vale para `volver` a esa versión anterior, desde
+`VOLVER` hasta que termine. Entre dos versiones que reservan no hace falta.
+
 **Por qué dos cambios.** Dos backends con envíos automáticos mandarían WhatsApp repetidos. La
 versión de paso arranca con `BO_DISABLE_BACKGROUND_WORKERS=1`; la definitiva solo arranca cuando la
 anterior está congelada y sin envíos a medias.

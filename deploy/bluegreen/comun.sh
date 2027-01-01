@@ -222,11 +222,15 @@ DE_ANTES() { echo "created_at <= '$T_CAMBIO+00'"; }
 AL_ARRANCAR() { echo "created_at < now() - interval '$((15 - ARRANQUE_MAX - 1)) seconds'"; }
 a_medias() { # DE_ANTES | AL_ARRANCAR
   # Una compra recién pagada la envía quien cobró. Las demás esperan al primer backend con envíos.
-  local regalos=''
-  [ "$1" = DE_ANTES ] || regalos="AND o.paid_at > now() - interval '3 minutes'"
+  # Una tarjeta regalo enviándose está reservada: 'pending' con next_attempt_at en el futuro (un
+  # reintento en espera es 'retrying'). Nadie más la toma, así que solo estorba para congelar.
+  # Estas tablas guardan la hora de Madrid.
+  local madrid="(now() AT TIME ZONE 'Europe/Madrid')" regalos
+  regalos="d.status='pending' OR d.next_attempt_at <= $madrid"
+  [ "$1" = DE_ANTES ] || regalos="d.next_attempt_at <= $madrid AND o.paid_at > $madrid - interval '3 minutes'"
   sql "SELECT (SELECT count(*) FROM message_deliveries WHERE status='pending' AND locked_at > now() - interval '5 minutes')
     + (SELECT count(*) FROM bot_inbound_queue WHERE state IN ('pending','running') AND created_at > now() - interval '10 minutes' AND $("$1"))
-    + (SELECT count(*) FROM gift_card_deliveries d JOIN gift_card_orders o ON o.id=d.order_id WHERE d.status IN ('pending','retrying') AND d.next_attempt_at <= now() $regalos)
+    + (SELECT count(*) FROM gift_card_deliveries d JOIN gift_card_orders o ON o.id=d.order_id WHERE d.status IN ('pending','retrying') AND ($regalos))
     + (SELECT count(*) FROM campaigns WHERE status='sending')
     + (SELECT count(*) FROM booking_reminder_deliveries WHERE status='pending' AND created_at > now() - interval '5 minutes')"
 }
