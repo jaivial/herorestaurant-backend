@@ -14,7 +14,7 @@ COMO_NGINX=(-H "Host: $WEB_HOST" -H 'X-Forwarded-Proto: https')
 # El teclado va por el descriptor 3: ninguna orden hija puede comerse una respuesta.
 exec 3<&0 </dev/null
 SEC=$(mktemp -d /dev/shm/nvc-sec-XXXXXX)
-LATIDO='' VIGILANTE='' PRUEBA='' ENS=''
+LATIDO='' VIGILANTE='' PRUEBA='' ENS='' CONGELADO=''
 
 titulo() { printf '\n== %s ==\n' "$*"; }
 decir() { printf '   %s\n' "$*"; }
@@ -27,6 +27,7 @@ al_salir() {
   trap '' INT TERM HUP
   trap - ERR
   set +e
+  [ -z "$CONGELADO" ] || descongelar "$CONGELADO"
   if [ -n "$VIGILANTE" ]; then
     kill "$VIGILANTE" 2>/dev/null
     wait "$VIGILANTE" 2>/dev/null
@@ -54,7 +55,7 @@ confirmar() { # texto PALABRA
 
 # --- estado de cada publicación --------------------------------------------------
 # ETAPA: vacía (nada cambiado) → levantando → preparado → verde → verde-solo → cambiando-final → final → cerrado.
-# Tras volver atrás queda en «vuelta».
+# Vuelta: volviendo (relevo) → reponiendo (anterior) → limpiando-vuelta (tráfico anterior) → vuelta.
 CAMPOS=(BE WEB BO ANTERIOR ETAPA COPIA IMG_PREVIA_BE IMG_PREVIA_BO T_CAMBIO T_PRIMERO COMPROBADO)
 abrir_estado() { # sufijo
   unset "${CAMPOS[@]}"
@@ -111,9 +112,22 @@ exigir_vigilante() {
 
 # --- contenedores ----------------------------------------------------------------------
 contenedor() { python3 "$AQUI/contenedor.py" "$@"; }
-existe() { grep -qx -- "$1" <<<"$(dk ps -a --format '{{.Names}}')"; }
+existe() {
+  local nombres
+  nombres=$(dk ps -a --format '{{.Names}}') || parar "no se puede comprobar el inventario de contenedores"
+  grep -qx -- "$1" <<<"$nombres"
+}
 imagen_de() { dk inspect "$1" --format '{{.Image}}'; }
-estado_de() { dk inspect "$1" --format '{{.State.Status}}' 2>/dev/null || echo no-existe; }
+estado_de() {
+  local estado
+  if estado=$(dk inspect "$1" --format '{{.State.Status}}' 2>/dev/null); then
+    echo "$estado"
+  elif existe "$1"; then
+    return 1
+  else
+    echo no-existe
+  fi
+}
 en_marcha() { [ "$(estado_de "$1")" = running ]; }
 revisar_contenedor() { # contenedor tipo
   dk inspect "$1" | contenedor revisar "$2" || parar "$1 no se puede copiar sin perder configuración"
@@ -155,15 +169,18 @@ matar() { # Con «kill» un contenedor congelado no vuelve a ejecutar nada
   case $(estado_de "$1") in
     paused) dk kill "$1" >/dev/null ;;
     running | restarting) dk stop "$1" >/dev/null ;;
+    exited | created | no-existe) return 0 ;;
+    *) parar "no se conoce el estado de $1; no se puede retirar" ;;
   esac
-  ! en_marcha "$1" || parar "$1 no se ha parado"
+  [ "$(estado_de "$1")" = exited ] || parar "$1 no se ha parado"
 }
 revivir() {
   case $(estado_de "$1") in
     paused) dk unpause "$1" >/dev/null ;;
     running) ;;
     no-existe) parar "no existe $1" ;;
-    *) dk start "$1" >/dev/null ;;
+    exited | created) dk start "$1" >/dev/null ;;
+    *) parar "no se conoce el estado de $1; no se puede arrancar" ;;
   esac
 }
 apartar() { # contenedor nombre: lo para y lo guarda. Repetible
@@ -179,7 +196,7 @@ reponer() { # nombre guardado
 
 # --- base de datos -----------------------------------------------------------------------
 sql() {
-  dk exec -e PGOPTIONS='-c default_transaction_read_only=on -c TimeZone=UTC' "$PG" \
+  dk exec -e "PGOPTIONS=-c default_transaction_read_only=on -c TimeZone=UTC${2:+ -c statement_timeout=$2}" "$PG" \
     psql -X -At -F ' ' -U postgres -d "$PGDB" -v ON_ERROR_STOP=1 -c "$1"
 }
 escribir_sql() { # Una transacción; el error la deshace entera
@@ -200,8 +217,7 @@ copiar_base() {
   decir "$fichero ($(du -h "$fichero" | cut -f1), $tablas tablas), leída entera"
 }
 
-# --- envíos a medias -----------------------------------------------------------------------
-# Sin corte, un pago a medias no estorba: cualquiera de las dos versiones lo completa.
+# --- envíos a medias ----------------------------------------------------------------------
 exigir_sin_campanas() {
   local n
   n=$(sql "SELECT count(*) FROM campaigns WHERE status='sending'")
@@ -220,24 +236,29 @@ avisar_recordatorios() {
 # dejaría la publicación parada. Lo contesta el siguiente backend con envíos al arrancar.
 DE_ANTES() { echo "created_at <= '$T_CAMBIO+00'"; }
 AL_ARRANCAR() { echo "created_at < now() - interval '$((15 - ARRANQUE_MAX - 1)) seconds'"; }
-a_medias() { # DE_ANTES | AL_ARRANCAR
-  # Una compra recién pagada la envía quien cobró. Las demás esperan al primer backend con envíos.
-  # Una tarjeta regalo enviándose está reservada: 'pending' con next_attempt_at en el futuro (un
-  # reintento en espera es 'retrying'). Nadie más la toma, así que solo estorba para congelar.
-  # Estas tablas guardan la hora de Madrid.
-  local madrid="(now() AT TIME ZONE 'Europe/Madrid')" regalos
-  regalos="d.status='pending' OR d.next_attempt_at <= $madrid"
-  [ "$1" = DE_ANTES ] || regalos="d.next_attempt_at <= $madrid AND o.paid_at > $madrid - interval '3 minutes'"
+a_medias() { # DE_ANTES | AL_ARRANCAR, [legado | reserva]
+  local regalos=0
+  # Arrancar al único ejecutor no tiene que esperar a los pagos que dejó en cola
+  # la versión de paso. Al retirar al legado, cualquier trabajo vencido pudo
+  # enviarse ya sin reserva; al retirar al nuevo, solo el pending con intentos.
+  if [ "$1" = DE_ANTES ]; then
+    case $2 in
+      legado) regalos="(SELECT count(*) FROM gift_card_deliveries WHERE status='pending'
+        OR (status='retrying' AND next_attempt_at <= (statement_timestamp() AT TIME ZONE 'Europe/Madrid')))" ;;
+      reserva) regalos="(SELECT count(*) FROM gift_card_deliveries WHERE status='pending' AND attempts > 0)" ;;
+      *) return 1 ;;
+    esac
+  fi
   sql "SELECT (SELECT count(*) FROM message_deliveries WHERE status='pending' AND locked_at > now() - interval '5 minutes')
     + (SELECT count(*) FROM bot_inbound_queue WHERE state IN ('pending','running') AND created_at > now() - interval '10 minutes' AND $("$1"))
-    + (SELECT count(*) FROM gift_card_deliveries d JOIN gift_card_orders o ON o.id=d.order_id WHERE d.status IN ('pending','retrying') AND ($regalos))
+    + $regalos
     + (SELECT count(*) FROM campaigns WHERE status='sending')
-    + (SELECT count(*) FROM booking_reminder_deliveries WHERE status='pending' AND created_at > now() - interval '5 minutes')"
+    + (SELECT count(*) FROM booking_reminder_deliveries WHERE status='pending' AND created_at > now() - interval '5 minutes')" 5s
 }
-esperar_sin_trabajo() { # DE_ANTES|AL_ARRANCAR segundos
+esperar_sin_trabajo() { # DE_ANTES|AL_ARRANCAR segundos [legado | reserva]
   local fin=$((SECONDS + $2)) n
   while :; do
-    n=$(a_medias "$1")
+    n=$(a_medias "$1" "${3:-}") && [[ $n =~ ^[0-9]+$ ]] || return 1
     [ "$n" != 0 ] || return 0
     [ "$SECONDS" -lt "$fin" ] || return 1
     sleep 0.2
@@ -251,40 +272,93 @@ esperar_bot() { # segundos
     sleep 1
   done
 }
-conexiones() { ss -tnH state established dst "127.0.0.1:$1" | wc -l; }
-drenar() { # puerto nombre segundos
+conexiones() {
+  # Un cliente puede cerrar su mitad mientras el backend aún procesa su petición.
+  ss -tanH "( sport = :$1 )" | awk '$1 ~ /^(ESTAB|CLOSE-WAIT|SYN-RECV)$/ { ++n } END { print n+0 }'
+}
+drenar() { # puerto nombre segundos [estricto]
   local fin=$((SECONDS + $3)) n
   decir "esperando a que terminen las peticiones de $2 (puerto $1)"
   while :; do
-    n=$(conexiones "$1")
+    n=$(conexiones "$1") && [[ $n =~ ^[0-9]+$ ]] || return 1
     [ "$n" != 0 ] || { decir "$2: sin conexiones"; return 0; }
     [ "$SECONDS" -lt "$fin" ] || break
     sleep 1
   done
+  [ "${4:-}" != estricto ] || return 1
   decir "$2: quedan $n conexiones tras $3 s. Son pantallas del panel o chats abiertos: se reconectan solos."
 }
-# Congela y mira la base: si el corte ha caído en mitad de un envío, lo suelta y lo repite. Se puede
-# repetir si se cortó con el contenedor ya congelado o parado.
-congelar_limpio() { # contenedor
-  local i
+drenar_seguro() { # puerto nombre segundos
+  drenar "$1" "$2" "$3" estricto ||
+    parar "no se puede confirmar que $2 haya terminado de atender HTTP; sigue en marcha. Repita cuando se cierren las conexiones"
+}
+# Tras congelar, repetir las dos comprobaciones: no cortar un pago ni un
+# envío iniciado entre el drenado y la pausa.
+congelar_limpio() { # contenedor puerto legado|reserva
+  local i n c
   descongelar "$1"
-  [ "$(estado_de "$1")" != exited ] || { decir "$1 ya estaba parado"; return 0; }
   for ((i = 0; i < 30; i++)); do
-    esperar_sin_trabajo DE_ANTES 300 || break
+    esperar_sin_trabajo DE_ANTES 300 "$3" || break
+    drenar_seguro "$2" "$1" "$ESPERA_WEB_VIEJA"
+    CONGELADO=$1
     congelar "$1"
-    [ "$(a_medias DE_ANTES)" != 0 ] || { decir "$1 congelado, sin envíos a medias"; return 0; }
+    if c=$(conexiones "$2") && [ "$c" = 0 ] && n=$(a_medias DE_ANTES "$3") && [ "$n" = 0 ]; then
+      decir "$1 congelado, sin pagos HTTP ni envíos a medias"
+      return 0
+    fi
     descongelar "$1"
+    CONGELADO=''
     sleep 2
   done
   descongelar "$1"
   parar "$1 no termina sus envíos. La web no se corta. Repita la misma orden enseguida"
 }
-# Quita un backend definitivo a medias. Si llegó a arrancar, podía estar enviando: no se corta a
-# mitad de un mensaje.
-quitar_definitiva() {
+# Los acuses son por ID de entrega, no por pedido: un reenvío explícito es otro trabajo.
+regalos_comprobar() { # predicado, diagnóstico
+  local n
+  n=$(sql "SELECT count(*) FROM gift_card_deliveries d WHERE $1 (
+      SELECT 1 FROM gift_card_events e WHERE e.order_id=d.order_id AND e.type='delivery_step'
+        AND split_part(e.actor, ':', 1)=d.id::text
+    )" 5s) && [[ $n =~ ^[0-9]+$ ]] || { decir "no se pudo comprobar el estado de los envíos de regalos"; return 1; }
+  [ "$n" = 0 ] || { decir "$n envío(s) de regalos $2"; return 1; }
+}
+regalos_admiten_corte() {
+  # El binario sin acuses pudo enviar una parte antes de entrar en backoff.
+  regalos_comprobar "d.status='retrying' AND NOT EXISTS" "en reintento sin acuses verificables"
+}
+regalos_admiten_volver() {
+  regalos_comprobar "d.status IN ('pending','retrying') AND EXISTS" "sin finalizar tienen acuses, incluidos los reintentos futuros"
+}
+# Solo con nginx en verde. Para volver, un resultado previo al drenaje no
+# autoriza el relevo: el definitivo aún podía persistir un acuse.
+quitar_definitiva() { # [volver]
   existe "$N_AZUL" || return 0
-  descongelar "$N"
-  ! esperar_puerto "$PUERTO_BE" /healthz 0 || congelar_limpio "$N"
+  [ "$(estado_de "$N_AZUL")" = exited ] || parar "el ejecutor anterior no está parado"
+  case $(estado_de "$N") in
+    running | paused)
+      congelar_limpio "$N" "$PUERTO_BE" reserva
+      if [ "${1:-}" = volver ] && ! regalos_admiten_volver; then
+        descongelar "$N"
+        CONGELADO=''
+        parar "vuelta bloqueada. La web sigue en la de paso. Deje al definitivo terminar o conciliar los envíos y repita «volver»"
+      fi
+      matar "$N"
+      [ "$(estado_de "$N")" = exited ] || parar "el ejecutor definitivo no está parado"
+      CONGELADO=''
+      ;;
+    exited | created | no-existe) ;;
+    *) parar "no se puede confirmar que el backend definitivo esté parado" ;;
+  esac
+  if [ "${1:-}" = volver ] && ! regalos_admiten_volver; then
+    # El proceso ya no puede escribir, pero una operación en la base iniciada
+    # antes de la pausa pudo terminar. No borrar el contenedor compatible.
+    guardar ETAPA verde-solo
+    if existe "$N"; then
+      revivir "$N"
+      parar "vuelta bloqueada. La web sigue en la de paso y el definitivo vuelve a enviar. Resuelva la causa y repita «volver»"
+    fi
+    parar "vuelta bloqueada. La web sigue en la de paso. Reanude el ejecutor compatible con «publicar»"
+  fi
   descartar "$N"
 }
 # El bot calla dos horas si cree que ha escrito una persona. Un mensaje automático que sale por una

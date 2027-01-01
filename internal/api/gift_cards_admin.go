@@ -194,8 +194,10 @@ func (s *Server) giftResend(w http.ResponseWriter, r *http.Request, rid int, act
 		giftWriteErr(w, err)
 		return
 	}
-	// The request ctx ends with this response; the send must outlive it.
-	go s.giftCards().ProcessDeliveries(context.WithoutCancel(r.Context()), giftDispatcher{s})
+	if !s.giftCardsQueueOnly {
+		// The request ctx ends with this response; the send must outlive it.
+		go s.giftCards().ProcessDeliveries(context.WithoutCancel(r.Context()), giftDispatcher{s})
+	}
 	httpx.WriteJSON(w, http.StatusOK, map[string]any{"success": true, "queued": true})
 }
 

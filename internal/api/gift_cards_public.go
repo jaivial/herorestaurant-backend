@@ -150,7 +150,10 @@ func (s *Server) handleGiftCardsCheckout(w http.ResponseWriter, r *http.Request)
 	cancelURL := base + "/tarjetas-regalo/pedido/{CHECKOUT_SESSION_ID}?cancelled=1"
 	if demo {
 		sessionID := "demo_" + o.PurchaseToken
-		_ = svc.AttachSession(r.Context(), o.ID, sessionID)
+		if err := svc.AttachSession(r.Context(), o.ID, sessionID); err != nil {
+			giftWriteErr(w, err)
+			return
+		}
 		if err := s.giftFulfill(r.Context(), rid, o.ID, "demo"); err != nil {
 			giftWriteErr(w, err)
 			return
@@ -180,7 +183,10 @@ func (s *Server) handleGiftCardsCheckout(w http.ResponseWriter, r *http.Request)
 		httpx.WriteJSON(w, http.StatusFailedDependency, map[string]any{"success": false, "message": "No se pudo abrir el pago con tarjeta"})
 		return
 	}
-	_ = svc.AttachSession(r.Context(), o.ID, sess.ID)
+	if err := svc.AttachSession(r.Context(), o.ID, sess.ID); err != nil {
+		giftWriteErr(w, err)
+		return
+	}
 	log.Printf("[gift_cards_v1] checkout_created restaurant=%d order=%d session=%s", rid, o.ID, sess.ID)
 	httpx.WriteJSON(w, http.StatusOK, map[string]any{"success": true, "checkoutUrl": sess.URL, "sessionId": sess.ID})
 }
@@ -188,7 +194,7 @@ func (s *Server) handleGiftCardsCheckout(w http.ResponseWriter, r *http.Request)
 // giftVerifySession re-reads a Checkout Session on the connected account and
 // fulfills when paid. Shared by webhook and the polling status endpoint.
 func (s *Server) giftVerifySession(ctx context.Context, rid int, o *giftcards.Order) error {
-	if o.Status != "pending" || o.StripeSessionID == "" || strings.HasPrefix(o.StripeSessionID, "demo_") {
+	if (o.Status != "pending" && o.Status != "failed") || o.StripeSessionID == "" || strings.HasPrefix(o.StripeSessionID, "demo_") {
 		return nil
 	}
 	accountID, _, ok := s.giftConnect(ctx, rid)
@@ -220,7 +226,7 @@ func (s *Server) handleGiftCardsOrderStatus(w http.ResponseWriter, r *http.Reque
 		giftWriteErr(w, err)
 		return
 	}
-	if o.Status == "pending" {
+	if o.Status == "pending" || o.Status == "failed" {
 		if err := s.giftVerifySession(r.Context(), rid, o); err != nil {
 			log.Printf("[gift_cards_v1] verify order=%d: %v", o.ID, err)
 		}
@@ -313,9 +319,9 @@ func (s *Server) handleGiftCardsRecover(w http.ResponseWriter, r *http.Request) 
 	httpx.WriteJSON(w, http.StatusOK, map[string]any{"success": true})
 }
 
-// giftHandleStripeEvent is called from the Connect webhook (signature already
-// verified, event de-duplicated). Returns true when the event was a gift one.
-func (s *Server) giftHandleStripeEvent(ctx context.Context, ev *integrations.Event) bool {
+// giftHandleStripeEvent reports whether the Connect event belongs to gifts.
+// A failed payment confirmation must keep the webhook eligible for retry.
+func (s *Server) giftHandleStripeEvent(ctx context.Context, ev *integrations.Event) (bool, error) {
 	var obj struct {
 		ID            string            `json:"id"`
 		Metadata      map[string]string `json:"metadata"`
@@ -327,7 +333,7 @@ func (s *Server) giftHandleStripeEvent(ctx context.Context, ev *integrations.Eve
 	switch ev.Type {
 	case "checkout.session.completed":
 		if obj.Metadata["gift_order_id"] == "" {
-			return false
+			return false, nil
 		}
 		o, err := svc.OrderBy(ctx, 0, "stripe_session_id", obj.ID)
 		if err == nil {
@@ -336,33 +342,33 @@ func (s *Server) giftHandleStripeEvent(ctx context.Context, ev *integrations.Eve
 		if err != nil {
 			log.Printf("[gift_cards_v1] webhook_complete session=%s: %v", obj.ID, err)
 		}
-		return true
+		return true, err
 	case "payment_intent.payment_failed":
 		if obj.Metadata["gift_order_id"] == "" {
-			return false
+			return false, nil
 		}
 		var id int64
 		fmt.Sscan(obj.Metadata["gift_order_id"], &id)
 		if o, err := svc.OrderBy(ctx, 0, "id", id); err == nil && o.Status == "pending" {
 			_ = svc.SetOrderStatus(ctx, o.ID, "failed", "stripe")
 		}
-		return true
+		return true, nil
 	case "charge.refunded":
 		if obj.PaymentIntent == "" {
-			return false
+			return false, nil
 		}
 		o, err := svc.OrderBy(ctx, 0, "stripe_payment_intent_id", obj.PaymentIntent)
 		if err != nil {
-			return false
+			return false, nil
 		}
 		status := "partially_refunded"
 		if obj.Refunded {
 			status = "refunded"
 		}
 		_ = svc.SetOrderStatus(ctx, o.ID, status, "stripe")
-		return true
+		return true, nil
 	}
-	return false
+	return false, nil
 }
 
 // giftServeQRPNG renders a card QR on the fly: fallback for qr_image_url when

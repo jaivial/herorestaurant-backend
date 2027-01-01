@@ -193,8 +193,8 @@ func giftWriteErr(w http.ResponseWriter, err error) {
 	}
 }
 
-// giftFulfill marks an order paid (idempotent) and prepares its assets; the
-// delivery worker sends email/WhatsApp from gift_card_deliveries.
+// giftFulfill commits the payment, cards and delivery jobs together. A
+// blue/green standby leaves all provider calls to the current executor.
 func (s *Server) giftFulfill(ctx context.Context, rid int, orderID int64, paymentIntent string) error {
 	o, created, err := s.giftCards().MarkPaid(ctx, orderID, paymentIntent)
 	if err != nil {
@@ -202,6 +202,9 @@ func (s *Server) giftFulfill(ctx context.Context, rid int, orderID int64, paymen
 	}
 	if created {
 		log.Printf("[gift_cards_v1] order_paid restaurant=%d order=%d", rid, o.ID)
+		if s.giftCardsQueueOnly {
+			return nil
+		}
 		go func() {
 			bg, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
 			defer cancel()
