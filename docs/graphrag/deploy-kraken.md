@@ -119,12 +119,7 @@ Cada 30 minutos, porque el horario usa una ventana `current_date … +60 días` 
   - `docker info --format '{{.SecurityOptions}}'` no debe contener `userns` ni `rootless`;
   - `docker exec newvillacarmen-backend-prod id -u` debe dar `0`.
 - Con `--network host`, `127.0.0.1:<puerto>` del contenedor es el loopback del host, así que llega a las instancias.
-- **Pendiente obligatorio antes de activar:** los scripts que recrean el contenedor solo conservan el env y `-v $VOLUME:/var/lib/herorestaurant`, y perderían el montaje en el siguiente despliegue:
-  - `scripts/cutover/40-switch.sh`
-  - `deploy/release-backend-prod.sh`
-  - `scripts/deploy-prod-binary.sh`
-
-  Añade el `-v /home/jaime/graphrag:/home/jaime/graphrag:ro` a su `docker run`, o recrea a mano con ese flag. Las variables sí se conservan, porque los scripts copian el env con `docker inspect`.
+- El montaje se conserva al publicar: `deploy/release-backend-prod.sh` copia todos los del contenedor en marcha.
 
 ## 6. Activar / desactivar
 Variables del contenedor:
@@ -134,12 +129,9 @@ VC_GRAPHRAG_REGISTRY=/home/jaime/graphrag/registry.tsv
 ```
 `VC_GRAPHRAG_REGISTRY` es obligatoria: dentro del contenedor HOME=/root y el valor por defecto `~/graphrag/registry.tsv` no existe.
 
-- **Activar:**
-  1. Copia el env del contenedor actual con `docker inspect` (como hacen los scripts), en un fichero 0600.
-  2. Añade las dos variables.
-  3. Recrea con el mismo `docker run` de `scripts/deploy-prod-binary.sh` (incluida la espera a un hueco sin envío de WhatsApp) más el `-v` del paso 5.
+- **Activar:** añade las dos variables a `/var/www/newvillacarmen/.env.backend-overrides` (0600) y publica con `deploy/release-backend-prod.sh` (ver `deploy/DEPLOY-PROD.md`).
 - **Desactivar:**
-  - Recrea igual con `VC_GRAPHRAG=0`, o sin la variable. Con el flag apagado el bot se comporta exactamente como antes; el registro se queda montado y no se consulta.
+  - Publica igual con `VC_GRAPHRAG=0`. Con el flag apagado el bot se comporta exactamente como antes; el registro se queda montado y no se consulta.
   - Sin recrear el contenedor: `sudo systemctl stop neo4j-rust-graphrag@<rid>`. Las consultas fallan, el bot recibe 0 snippets y sigue con el RAG actual. Lo único que se ve es `graph_hits=0` en el log.
 - **Comprobación tras activar:** en los logs del backend, `wa_bot_graphrag_v1 restaurant_id=<rid> text_len=… graph_hits=N`. Solo se registran recuentos.
 
