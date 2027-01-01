@@ -4,6 +4,7 @@ package api
 // /api/admin/stripe/connect/* and /api/admin/holidays.
 
 import (
+	"context"
 	"encoding/json"
 	"net/http"
 	"strconv"
@@ -193,7 +194,8 @@ func (s *Server) giftResend(w http.ResponseWriter, r *http.Request, rid int, act
 		giftWriteErr(w, err)
 		return
 	}
-	go s.giftCards().ProcessDeliveries(r.Context(), giftDispatcher{s})
+	// The request ctx ends with this response; the send must outlive it.
+	go s.giftCards().ProcessDeliveries(context.WithoutCancel(r.Context()), giftDispatcher{s})
 	httpx.WriteJSON(w, http.StatusOK, map[string]any{"success": true, "queued": true})
 }
 

@@ -3623,7 +3623,7 @@ QR: codifica `{PUBLIC_BASE_URL del restaurante}/gc/v/{qrToken}`. Página de comp
 Tools Forky: gift_cards_products, gift_cards_search_orders, gift_cards_card, gift_cards_stats, gift_cards_holidays, gift_cards_redeem*, gift_cards_resend*, gift_cards_void_order* (*con token de confirmación).
 
 ### Envíos
-`gift_card_deliveries` (email siempre; WhatsApp si hay teléfono). Worker cada minuto, backoff exponencial (1,2,4,8 min), `failed` tras 5 intentos. Email vía proveedor del restaurante (PDF adjunto); WhatsApp vía gateway del bot (texto + PNG + PDF). Assets en BunnyCDN del restaurante: `gift-cards/{purchaseToken}/qr-{code}.png|tarjetas.png|recibo.pdf`.
+`gift_card_deliveries` (email siempre; WhatsApp si hay teléfono). Worker cada minuto, backoff exponencial (1,2,4,8 min), `failed` tras 5 intentos. Cada envío se reserva en la base antes de mandarlo (`pending` con `next_attempt_at` a 5 min): solo lo manda quien lo reserva y, si muere, se retoma al vencer. Un reintento no repite los mensajes ya aceptados (`gift_card_events`, tipo `delivery_step`). Email vía proveedor del restaurante (PDF adjunto); WhatsApp vía gateway del bot (texto + PNG + PDF). Assets en BunnyCDN del restaurante: `gift-cards/{purchaseToken}/qr-{code}.png|tarjetas.png|recibo.pdf`.
 
 ### Cambios ronda de integración (gift_cards_v1.r2)
 - Stripe: success_url `{base}/tarjetas-regalo/pedido/{CHECKOUT_SESSION_ID}`, cancel_url `{base}/tarjetas-regalo/pedido/{CHECKOUT_SESSION_ID}?cancelled=1`.
